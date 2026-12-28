@@ -4,7 +4,8 @@ on:
   push:
     branches: [main]
 jobs:
-  # Builds, tests and lints `packcache` on every platform that `release.yml` publishes, with the same setup.
+  # Builds, tests and lints `packcache` on every released platform with the action already on `main`, then hands
+  # the Linux x64 binary to the jobs below so that they test this change's `packcache` and `buck2/` together.
   test-packcache:
     strategy:
       fail-fast: false
@@ -16,43 +17,77 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: ./buck2
+      - uses: ravi-upadhyay-pi/setup-ci/buck2@main
         with:
           cache-key-prefix: setup-ci-packcache-${{ matrix.platform }}
       - run: buck2 build //packcache/...
       - run: buck2 test //packcache/...
-  # End-to-end cache test for repos using Buck2's built-in `prelude` cell.
+      - if: matrix.platform == 'linux-x64'
+        run: |
+          node --test buck2/tests/main_test.cjs
+          buck2 build //packcache:packcache --out /tmp/packcache-bin/packcache
+      - if: matrix.platform == 'linux-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packcache-linux-x64
+          path: /tmp/packcache-bin/packcache
+  # End-to-end packcache save and restore test for repos using Buck2's built-in `prelude` cell.
   test-prelude-cache:
+    needs: [test-packcache]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: buck2/tests/prepare_fixture.sh prelude /tmp/smoke-prelude --git
+      - uses: actions/download-artifact@v4
+        with:
+          name: packcache-linux-x64
+          path: /tmp/packcache-bin
+      - run: chmod +x /tmp/packcache-bin/packcache
       - uses: ./buck2
+        env:
+          PACKCACHE_BIN: /tmp/packcache-bin/packcache
         with:
           cache-key-prefix: setup-ci-buck2-prelude
           max-cache-gb: '1'
+          save-cache: always
           working-directory: /tmp/smoke-prelude
       - run: buck2/tests/verify_cache.sh /tmp/smoke-prelude --run-tests --check-git --expect-platform auto
-  # End-to-end cache test for minimal repos that do not declare a `prelude` cell (also exercises `save-cache: always`).
+  # End-to-end packcache test for minimal repos that do not declare a `prelude` cell.
   test-minimal-cache:
+    needs: [test-packcache]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: buck2/tests/prepare_fixture.sh minimal /tmp/smoke-minimal
+      - uses: actions/download-artifact@v4
+        with:
+          name: packcache-linux-x64
+          path: /tmp/packcache-bin
+      - run: chmod +x /tmp/packcache-bin/packcache
       - uses: ./buck2
+        env:
+          PACKCACHE_BIN: /tmp/packcache-bin/packcache
         with:
           cache-key-prefix: setup-ci-buck2-minimal
           max-cache-gb: '1'
           save-cache: always
           working-directory: /tmp/smoke-minimal
       - run: buck2/tests/verify_cache.sh /tmp/smoke-minimal --expect-platform auto
-  # Verifies `execution-platforms: keep` preserves the repo's platform config while still caching.
+  # Verifies `execution-platforms: keep` preserves the repo's platform config while still caching (read-only on PRs).
   test-keep-execution-platforms:
+    needs: [test-packcache]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: buck2/tests/prepare_fixture.sh keep_platforms /tmp/smoke-keep --git
+      - uses: actions/download-artifact@v4
+        with:
+          name: packcache-linux-x64
+          path: /tmp/packcache-bin
+      - run: chmod +x /tmp/packcache-bin/packcache
       - uses: ./buck2
+        env:
+          PACKCACHE_BIN: /tmp/packcache-bin/packcache
         with:
           cache-key-prefix: setup-ci-buck2-keep
           execution-platforms: keep
@@ -61,23 +96,39 @@ jobs:
       - run: buck2/tests/verify_cache.sh /tmp/smoke-keep --check-git --expect-platform keep
   # Verifies `execution-platforms: <target>` overrides `[build] execution_platforms` without injecting a helper cell.
   test-custom-execution-platform:
+    needs: [test-packcache]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: buck2/tests/prepare_fixture.sh custom_platform /tmp/smoke-custom --git
+      - uses: actions/download-artifact@v4
+        with:
+          name: packcache-linux-x64
+          path: /tmp/packcache-bin
+      - run: chmod +x /tmp/packcache-bin/packcache
       - uses: ./buck2
+        env:
+          PACKCACHE_BIN: /tmp/packcache-bin/packcache
         with:
           cache-key-prefix: setup-ci-buck2-custom
           execution-platforms: //platforms:ci
           max-cache-gb: '1'
           working-directory: /tmp/smoke-custom
       - run: buck2/tests/verify_cache.sh /tmp/smoke-custom --check-git --expect-platform //platforms:ci
-  # Verifies `enable-cache: 'false'` installs Buck2 cleanly without creating cache files or a daemon.
+  # Verifies `enable-cache: 'false'` installs Buck2 cleanly without creating cache files or starting daemons.
   test-no-cache:
+    needs: [test-packcache]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packcache-linux-x64
+          path: /tmp/packcache-bin
+      - run: chmod +x /tmp/packcache-bin/packcache
       - uses: ./buck2
+        env:
+          PACKCACHE_BIN: /tmp/packcache-bin/packcache
         with:
           enable-cache: 'false'
       - run: buck2/tests/verify_no_cache.sh

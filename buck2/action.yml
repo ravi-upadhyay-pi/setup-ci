@@ -1,5 +1,5 @@
 name: Setup Buck2
-description: Install Buck2 and optionally configure a localhost bazel-remote REAPI action cache backed by actions/cache.
+description: Install Buck2 and optionally configure a localhost bazel-remote REAPI cache backed by the Blood packcache GitHub Actions Cache v2 proxy.
 inputs:
   buck2-version:
     description: Buck2 release tag to install.
@@ -10,11 +10,11 @@ inputs:
     required: false
     default: '2.6.4'
   cache-key-prefix:
-    description: Prefix for the GitHub Actions cache key storing the bazel-remote directory.
+    description: Prefix for the GitHub Actions cache key storing the REAPI cache.
     required: false
     default: 'buck2-re'
   enable-cache:
-    description: Enable localhost bazel-remote REAPI action cache and CAS.
+    description: Enable localhost bazel-remote REAPI action cache and CAS backed by packcache.
     required: false
     default: 'true'
   save-cache:
@@ -34,57 +34,7 @@ inputs:
     required: false
     default: '.'
 runs:
-  using: composite
-  steps:
-    - name: Cache Buck2 binary
-      id: buck2-cache
-      uses: actions/cache@v4
-      with:
-        path: ~/.local/bin/buck2
-        key: buck2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.buck2-version }}
-    - name: Install Buck2
-      shell: bash
-      env:
-        BUCK2_VERSION: ${{ inputs.buck2-version }}
-        CACHE_HIT: ${{ steps.buck2-cache.outputs.cache-hit }}
-      run: '"${{ github.action_path }}/scripts/install_buck2.sh"'
-    - name: Cache bazel-remote binary
-      if: inputs.enable-cache == 'true'
-      id: bazel-remote-cache
-      uses: actions/cache@v4
-      with:
-        path: ~/.local/bin/bazel-remote
-        key: bazel-remote-${{ runner.os }}-${{ runner.arch }}-${{ inputs.bazel-remote-version }}
-    - name: Install bazel-remote
-      if: inputs.enable-cache == 'true'
-      shell: bash
-      env:
-        BAZEL_REMOTE_VERSION: ${{ inputs.bazel-remote-version }}
-        CACHE_HIT: ${{ steps.bazel-remote-cache.outputs.cache-hit }}
-      run: '"${{ github.action_path }}/scripts/install_bazel_remote.sh"'
-    - name: Restore and save Buck2 REAPI cache
-      if: inputs.enable-cache == 'true' && (inputs.save-cache == 'always' || (inputs.save-cache == 'default-branch' && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
-      uses: actions/cache@v4
-      with:
-        path: /tmp/buck2-re-cache
-        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-        restore-keys: |
-          ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-
-    - name: Restore Buck2 REAPI cache (read-only)
-      if: inputs.enable-cache == 'true' && !(inputs.save-cache == 'always' || (inputs.save-cache == 'default-branch' && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
-      uses: actions/cache/restore@v4
-      with:
-        path: /tmp/buck2-re-cache
-        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-        restore-keys: |
-          ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-
-    - name: Start bazel-remote and configure Buck2 cache
-      if: inputs.enable-cache == 'true'
-      shell: bash
-      env:
-        ACTION_PATH: ${{ github.action_path }}
-        EXEC_PLATFORMS: ${{ inputs.execution-platforms }}
-        MAX_CACHE_GB: ${{ inputs.max-cache-gb }}
-        SAVE_CACHE: ${{ inputs.save-cache }}
-        WORKDIR: ${{ inputs.working-directory }}
-      run: '"${{ github.action_path }}/scripts/configure_cache.sh"'
+  using: node24
+  main: scripts/main.cjs
+  post: scripts/post.cjs
+  post-if: "success()"

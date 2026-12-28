@@ -44,6 +44,8 @@ check_git_clean() {
 
 check_config_state
 check_git_clean
+curl -fsS http://127.0.0.1:8981/status >/dev/null
+curl -fsS http://127.0.0.1:8982/_health >/dev/null
 
 # Cold build must miss cache (0%); capture timestamped output.
 LOG1=$(mktemp)
