@@ -1,0 +1,6 @@
+load(":defs.bzl", "stamp")
+
+stamp(
+    name = "hello",
+    salt = "salt.txt",
+)

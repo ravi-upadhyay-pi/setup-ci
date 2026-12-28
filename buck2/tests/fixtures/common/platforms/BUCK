@@ -1,0 +1,14 @@
+load(":defs.bzl", "exec_platform")
+
+# Non-cached local default platform and cached CI platform for execution-platforms tests.
+exec_platform(
+    name = "local",
+    cached = False,
+    visibility = ["PUBLIC"],
+)
+
+exec_platform(
+    name = "ci",
+    cached = True,
+    visibility = ["PUBLIC"],
+)

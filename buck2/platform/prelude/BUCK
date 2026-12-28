@@ -1,0 +1,11 @@
+# Copied into `.buck2-ci-cache/` for repos using Buck2's `prelude` cell,
+# exposing a host-matched execution platform with local REAPI caching enabled.
+load("@prelude//platforms:defs.bzl", "host_configuration")
+load(":defs.bzl", "cached_execution_platform")
+
+cached_execution_platform(
+    name = "default",
+    cpu_configuration = host_configuration.cpu,
+    os_configuration = host_configuration.os,
+    visibility = ["PUBLIC"],
+)
