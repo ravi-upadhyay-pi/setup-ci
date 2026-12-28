@@ -1,0 +1,557 @@
+/// Locality-aware chunking, packfile slicing, LZ4/raw chunk encoding, and
+/// hot/cold compaction planning.
+namespace packcache
+
+/// Chunk payload stored verbatim (avoids double-compressing already-zstd `cas.v2` blobs).
+pub const CHUNK_CODEC_RAW: i64 = 0
+
+/// Chunk payload compressed with an LZ4 v1.6.4 frame.
+pub const CHUNK_CODEC_LZ4: i64 = 1
+
+/// Error raised when chunk decompression fails or exceeds bounds.
+@derive(std.Eq, std.Show)
+pub enum PackError {
+    BadCodec { codec: i64 },
+    DecompressFailed { detail: str },
+}
+
+/// Tuning knobs for chunk formation, packfile sizing, and small-pack compaction.
+@derive(Copy, std.Eq, std.Show)
+pub struct PlanConfig {
+    /// Blobs at or above this size get isolated into 1-blob chunks (2 MiB).
+    pub large_blob_bytes: u64 = 2_097_152
+    /// Target uncompressed size for coalesced small-blob chunks (2 MiB).
+    pub target_chunk_bytes: u64 = 2_097_152
+    /// Minimum accumulated bytes in a package node before sealing instead of bubbling up (1.5 MiB).
+    pub min_seal_bytes: u64 = 1_572_864
+    /// Target maximum compressed size per immutable packfile (32 MiB, keeps uploads single-shot).
+    pub max_pack_bytes: u64 = 33_554_432
+    /// Packfiles smaller than this threshold count as small packs eligible for compaction (8 MiB).
+    pub small_pack_threshold_bytes: u64 = 8_388_608
+    /// Trigger compaction when small-pack count strictly exceeds this limit.
+    pub compact_max_small_packs: u64 = 8
+}
+
+/// Returns default production planning thresholds.
+pub fn PlanConfig.default() -> PlanConfig {
+    PlanConfig {}
+}
+
+/// A newly staged CAS blob awaiting chunk assignment at flush time.
+@derive(std.Eq, std.Show)
+pub struct StagedBlob {
+    pub kind: str
+    pub digest: str
+    pub size: u64
+    pub cohort: str
+    pub action_id: u64
+    pub arrival_seq: u64
+}
+
+/// Placement of one blob inside a planned chunk's uncompressed byte stream.
+@derive(std.Eq, std.Show)
+pub struct PlannedBlobRef {
+    pub kind: str
+    pub digest: str
+    pub in_offset: u64
+    pub length: u64
+}
+
+/// One chunk planned for packing into a packfile.
+@derive(std.Eq, std.Show)
+pub struct PlannedChunk {
+    pub cohort: str
+    pub tier: i64
+    pub uncompressed_len: u64
+    pub blobs: Vec<PlannedBlobRef>
+}
+
+/// One packfile composed of planned chunks (same tier, bounded by `max_pack_bytes`).
+@derive(std.Eq, std.Show)
+pub struct PlannedPack {
+    pub tier: i64
+    pub chunks: Vec<PlannedChunk>
+    pub est_bytes: u64
+}
+
+/// Existing blob metadata considered during small-pack compaction.
+@derive(std.Eq, std.Show)
+pub struct CompactCandidateBlob {
+    pub kind: str
+    pub digest: str
+    pub pack_id: str
+    pub size: u64
+    pub cohort: str
+    pub hit_count: i64
+    pub read_seq: i64
+    pub referenced: bool
+}
+
+/// Existing pack summary used to decide whether compaction triggers.
+@derive(std.Eq, std.Show)
+pub struct PackSummary {
+    pub pack_id: str
+    pub size_bytes: u64
+    pub tier: i64
+}
+
+/// Output of compaction planning: which small packs to replace and what packs to emit.
+@derive(std.Eq, std.Show)
+pub struct CompactionPlan {
+    pub source_pack_ids: Vec<str>
+    pub hot_packs: Vec<PlannedPack>
+    pub cold_packs: Vec<PlannedPack>
+    pub dropped_dead_blobs: u64
+}
+
+/// Atomic group of small blobs emitted by the same action within one cohort.
+priv struct ActionAtom {
+    priv cohort: str
+    priv action_id: u64
+    priv min_seq: u64
+    priv total_bytes: u64
+    priv blobs: Vec<StagedBlob>
+}
+
+/// Counts `/` separators in `cohort` (depth `0` is a top-level cell or `_misc`).
+priv fn cohort_depth(cohort: str) -> u64 {
+    let depth: u64 = 0
+    for i in 0..cohort.len() {
+        if cohort.byte(i) == '/' {
+            depth += 1
+        }
+    }
+    depth
+}
+
+/// Returns the parent package path of `cohort` (one segment shorter), or `cohort` at depth `0`.
+priv fn parent_cohort(cohort: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..cohort.len() {
+        if cohort.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(pos) => cohort[0..pos].clone(),
+        .None => cohort.clone(),
+    }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    std.bytes.cmp(a, b)
+}
+
+/// Builds a chunk from a non-empty list of blobs, computing contiguous `in_offset`s.
+priv fn make_chunk(cohort: str, tier: i64, blobs: [StagedBlob]) -> PlannedChunk {
+    let refs: Vec<PlannedBlobRef> = Vec.with_capacity(blobs.len())
+    let off: u64 = 0
+    for b in blobs {
+        refs.push(PlannedBlobRef {
+            kind: b.kind.clone(),
+            digest: b.digest.clone(),
+            in_offset: off,
+            length: b.size,
+        })
+        off += b.size
+    }
+    PlannedChunk {
+        cohort: cohort.clone(),
+        tier,
+        uncompressed_len: off,
+        blobs: move refs,
+    }
+}
+
+/// Emits full chunks up to `target` from `atoms`, keeping each action's blobs together
+/// unless a single action exceeds `target`. When `seal_remainder` is `false`, trailing
+/// atoms below `min_seal` are returned so they can bubble up to their parent cohort.
+priv fn emit_atoms_into_chunks(
+    cohort: str,
+    tier: i64,
+    move atoms: Vec<ActionAtom>,
+    target: u64,
+    min_seal: u64,
+    seal_remainder: bool,
+    mut out: Vec<PlannedChunk>,
+) -> Vec<ActionAtom> {
+    let sorted: Vec<ActionAtom> = atoms
+    sorted.sort_by { a, b =>
+        let c1: Ordering = cmp_str(a.cohort, b.cohort)
+        if c1 != .Equal { return c1 }
+        let c2: Ordering = cmp_u64(a.action_id, b.action_id)
+        if c2 != .Equal { return c2 }
+        cmp_u64(a.min_seq, b.min_seq)
+    }
+    let cur_atoms: Vec<ActionAtom> = []
+    let cur_bytes: u64 = 0
+    for atom in sorted {
+        // If a single action atom is larger than target, flush pending atoms first, then slice it.
+        if atom.total_bytes > target {
+            if cur_atoms.len() > 0 {
+                let merged: Vec<StagedBlob> = []
+                for ca in cur_atoms {
+                    for b in ca.blobs { merged.push(b.clone()) }
+                }
+                out.push(make_chunk(cohort, tier, merged.view_of()))
+                cur_atoms.clear()
+                cur_bytes = 0
+            }
+            let slice_blobs: Vec<StagedBlob> = []
+            let slice_bytes: u64 = 0
+            for b in atom.blobs {
+                if slice_blobs.len() > 0 && slice_bytes + b.size > target {
+                    out.push(make_chunk(cohort, tier, slice_blobs.view_of()))
+                    slice_blobs.clear()
+                    slice_bytes = 0
+                }
+                slice_bytes += b.size
+                slice_blobs.push(b.clone())
+            }
+            if slice_blobs.len() > 0 {
+                out.push(make_chunk(cohort, tier, slice_blobs.view_of()))
+            }
+        } else {
+            if cur_atoms.len() > 0 && cur_bytes + atom.total_bytes > target {
+                let merged: Vec<StagedBlob> = []
+                for ca in cur_atoms {
+                    for b in ca.blobs { merged.push(b.clone()) }
+                }
+                out.push(make_chunk(cohort, tier, merged.view_of()))
+                cur_atoms.clear()
+                cur_bytes = 0
+            }
+            cur_bytes += atom.total_bytes
+            cur_atoms.push(atom.clone())
+        }
+    }
+    if cur_atoms.len() > 0 && (seal_remainder || cur_bytes >= min_seal) {
+        let merged: Vec<StagedBlob> = []
+        for ca in cur_atoms {
+            for b in ca.blobs { merged.push(b.clone()) }
+        }
+        out.push(make_chunk(cohort, tier, merged.view_of()))
+        return []
+    }
+    cur_atoms
+}
+
+/// Groups staged blobs into locality-optimized chunks.
+///
+/// Blobs `>= large_blob_bytes` become isolated 1-blob chunks so range reads never waste
+/// bytes on neighbors. Small blobs are grouped by `(cohort, action_id)` and walked
+/// bottom-up through the package path tree so sibling packages coalesce up to ~2 MiB
+/// without crossing top-level cell boundaries unless the cell tail is tiny.
+pub fn plan_chunks(blobs: [StagedBlob], cfg: PlanConfig, tier: i64 = 0) -> Vec<PlannedChunk> {
+    let large: Vec<StagedBlob> = []
+    let small: Vec<StagedBlob> = []
+    for b in blobs {
+        if b.size >= cfg.large_blob_bytes {
+            large.push(b.clone())
+        } else {
+            small.push(b.clone())
+        }
+    }
+    large.sort_by { a, b =>
+        let c1: Ordering = cmp_str(a.cohort, b.cohort)
+        if c1 != .Equal { return c1 }
+        let c2: Ordering = cmp_u64(a.action_id, b.action_id)
+        if c2 != .Equal { return c2 }
+        let c3: Ordering = cmp_u64(a.arrival_seq, b.arrival_seq)
+        if c3 != .Equal { return c3 }
+        cmp_str(a.digest, b.digest)
+    }
+    let chunks: Vec<PlannedChunk> = []
+    for lb in large {
+        let single: Vec<StagedBlob> = [lb.clone()]
+        chunks.push(make_chunk(lb.cohort, tier, single.view_of()))
+    }
+    if small.len() == 0 {
+        return chunks
+    }
+    // Sort small blobs so action atoms form in deterministic order.
+    small.sort_by { a, b =>
+        let c1: Ordering = cmp_str(a.cohort, b.cohort)
+        if c1 != .Equal { return c1 }
+        let c2: Ordering = cmp_u64(a.action_id, b.action_id)
+        if c2 != .Equal { return c2 }
+        let c3: Ordering = cmp_u64(a.arrival_seq, b.arrival_seq)
+        if c3 != .Equal { return c3 }
+        cmp_str(a.digest, b.digest)
+    }
+    let tree: Map<str, Vec<ActionAtom>> = Map.new()
+    let max_depth: u64 = 0
+    let cur_cohort: str = ""
+    let cur_action: u64 = 0
+    let cur_list: Vec<StagedBlob> = []
+    let cur_bytes: u64 = 0
+    let cur_seq: u64 = 0
+    for b in small {
+        let c_name: str = if b.cohort.len() > 0 { b.cohort.clone() } else { "_misc" }
+        let same_group: bool = cur_list.len() > 0 && c_name == cur_cohort && b.action_id == cur_action
+        if !same_group && cur_list.len() > 0 {
+            let d: u64 = cohort_depth(cur_cohort)
+            if d > max_depth { max_depth = d }
+            let bucket: Vec<ActionAtom> = tree.remove(cur_cohort) ?? []
+            bucket.push(ActionAtom {
+                cohort: cur_cohort.clone(),
+                action_id: cur_action,
+                min_seq: cur_seq,
+                total_bytes: cur_bytes,
+                blobs: cur_list.clone(),
+            })
+            tree.insert(cur_cohort.clone(), move bucket)
+            cur_list.clear()
+            cur_bytes = 0
+        }
+        if cur_list.len() == 0 {
+            cur_cohort = c_name
+            cur_action = b.action_id
+            cur_seq = b.arrival_seq
+        }
+        cur_bytes += b.size
+        cur_list.push(b.clone())
+    }
+    if cur_list.len() > 0 {
+        let d: u64 = cohort_depth(cur_cohort)
+        if d > max_depth { max_depth = d }
+        let bucket: Vec<ActionAtom> = tree.remove(cur_cohort) ?? []
+        bucket.push(ActionAtom {
+            cohort: cur_cohort.clone(),
+            action_id: cur_action,
+            min_seq: cur_seq,
+            total_bytes: cur_bytes,
+            blobs: cur_list,
+        })
+        tree.insert(cur_cohort, move bucket)
+    }
+    // Bottom-up walk from deepest packages up to depth 1 (never bubbling past top-level cell root).
+    let depth: u64 = max_depth
+    while depth >= 1 {
+        let keys_at_depth: Vec<str> = []
+        for k in tree.keys_view() {
+            if cohort_depth(k) == depth {
+                keys_at_depth.push(k.clone())
+            }
+        }
+        keys_at_depth.sort()
+        for key in keys_at_depth {
+            let atoms: Vec<ActionAtom> = tree.remove(key) ?? []
+            let total: u64 = 0
+            for a in atoms { total += a.total_bytes }
+            let rem: Vec<ActionAtom> = if total >= cfg.min_seal_bytes {
+                emit_atoms_into_chunks(key, tier, move atoms, cfg.target_chunk_bytes, cfg.min_seal_bytes, false, mut chunks)
+            } else {
+                atoms
+            }
+            if rem.len() > 0 {
+                let pkey: str = parent_cohort(key)
+                let parent_bucket: Vec<ActionAtom> = tree.remove(pkey) ?? []
+                for a in rem {
+                    parent_bucket.push(a.clone())
+                }
+                tree.insert(pkey, move parent_bucket)
+            }
+        }
+        depth -= 1
+    }
+    // Depth 0 (top-level cells and `_misc`): seal substantial cells independently and
+    // coalesce tiny cross-cell tails (below `min_seal_bytes / 4`) to avoid tiny chunks.
+    let root_keys: Vec<str> = []
+    for k in tree.keys_view() {
+        root_keys.push(k.clone())
+    }
+    root_keys.sort()
+    let tiny_threshold: u64 = cfg.min_seal_bytes / 4
+    let tiny_tail: Vec<ActionAtom> = []
+    for key in root_keys {
+        let atoms: Vec<ActionAtom> = tree.remove(key) ?? []
+        let total: u64 = 0
+        for a in atoms { total += a.total_bytes }
+        if total < tiny_threshold && key != "_misc" {
+            for a in atoms { tiny_tail.push(a.clone()) }
+        } else {
+            let _ = emit_atoms_into_chunks(key, tier, move atoms, cfg.target_chunk_bytes, cfg.min_seal_bytes, true, mut chunks)
+        }
+    }
+    if tiny_tail.len() > 0 {
+        let _ = emit_atoms_into_chunks("_mixed", tier, move tiny_tail, cfg.target_chunk_bytes, cfg.min_seal_bytes, true, mut chunks)
+    }
+    chunks
+}
+
+/// Slices planned chunks into immutable packfiles bounded by `cfg.max_pack_bytes`.
+pub fn plan_packs(move chunks: Vec<PlannedChunk>, cfg: PlanConfig, tier: i64 = 0) -> Vec<PlannedPack> {
+    let sorted: Vec<PlannedChunk> = chunks
+    sorted.sort_by { a, b =>
+        let c1: Ordering = cmp_str(a.cohort, b.cohort)
+        if c1 != .Equal { return c1 }
+        cmp_u64(a.uncompressed_len, b.uncompressed_len)
+    }
+    let packs: Vec<PlannedPack> = []
+    let cur: Vec<PlannedChunk> = []
+    let cur_bytes: u64 = 0
+    for ch in sorted {
+        if cur.len() > 0 && cur_bytes + ch.uncompressed_len > cfg.max_pack_bytes {
+            let taken: Vec<PlannedChunk> = std.mem.take(mut cur)
+            packs.push(PlannedPack { tier, chunks: move taken, est_bytes: cur_bytes })
+            cur_bytes = 0
+        }
+        cur_bytes += ch.uncompressed_len
+        cur.push(ch.clone())
+    }
+    if cur.len() > 0 {
+        packs.push(PlannedPack { tier, chunks: cur, est_bytes: cur_bytes })
+    }
+    packs
+}
+
+/// Compresses a chunk with LZ4 only when it saves at least 5%, avoiding wasted CPU
+/// and expansion on already-zstd `cas.v2` payloads.
+pub fn encode_chunk_payload(raw: [u8]) -> (Vec<u8>, i64) {
+    if raw.len() == 0 {
+        return ([], CHUNK_CODEC_RAW)
+    }
+    let compressed: Vec<u8> = lz4.compress_frame(raw)
+    if compressed.len() * 100 < raw.len() * 95 {
+        return (move compressed, CHUNK_CODEC_LZ4)
+    }
+    let copy: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw {
+        copy.push(b)
+    }
+    (move copy, CHUNK_CODEC_RAW)
+}
+
+/// Decodes a fetched chunk payload according to its recorded codec (`CHUNK_CODEC_RAW` or `CHUNK_CODEC_LZ4`).
+pub fn decode_chunk_payload(wire: [u8], codec: i64, uncompressed_len: u64) -> Vec<u8> fails { PackError } {
+    if codec == CHUNK_CODEC_RAW {
+        let copy: Vec<u8> = Vec.with_capacity(wire.len())
+        for b in wire {
+            copy.push(b)
+        }
+        return copy
+    }
+    if codec == CHUNK_CODEC_LZ4 {
+        let max_out: u64 = uncompressed_len + 64
+        return try {
+            lz4.decompress_frame(wire, max_out)?
+        } catch {
+            e => fail PackError.DecompressFailed { detail: std.text.show(e) },
+        }
+    }
+    fail PackError.BadCodec { codec }
+}
+
+/// Plans hot/cold compaction when small packs (`< small_pack_threshold_bytes`) exceed
+/// `compact_max_small_packs`.
+///
+/// Surviving blobs with `hit_count > 0` are promoted into a `tier = 1` hot pack ordered
+/// by `read_seq` (maximizing sequential read-ahead on subsequent warm builds); remaining
+/// referenced cold blobs are merged by cohort into `tier = 0` pack(s); unreferenced cold
+/// blobs are dropped.
+pub fn plan_compaction(
+    packs: [PackSummary],
+    blobs: [CompactCandidateBlob],
+    cfg: PlanConfig,
+) -> CompactionPlan {
+    let small_ids: Vec<str> = []
+    let small_set: Set<str> = Set.new()
+    for p in packs {
+        if p.size_bytes < cfg.small_pack_threshold_bytes {
+            small_ids.push(p.pack_id.clone())
+            let _ = small_set.insert(p.pack_id.clone())
+        }
+    }
+    small_ids.sort()
+    if small_ids.len() <= cfg.compact_max_small_packs {
+        return CompactionPlan {
+            source_pack_ids: [],
+            hot_packs: [],
+            cold_packs: [],
+            dropped_dead_blobs: 0,
+        }
+    }
+    let hot_raw: Vec<CompactCandidateBlob> = []
+    let cold_staged: Vec<StagedBlob> = []
+    let dropped: u64 = 0
+    let seq: u64 = 0
+    for b in blobs {
+        if !small_set.contains(b.pack_id) {
+            continue
+        }
+        if !b.referenced && b.hit_count <= 0 {
+            dropped += 1
+            continue
+        }
+        if b.hit_count > 0 {
+            hot_raw.push(b.clone())
+        } else {
+            cold_staged.push(StagedBlob {
+                kind: b.kind.clone(),
+                digest: b.digest.clone(),
+                size: b.size,
+                cohort: b.cohort.clone(),
+                action_id: 0,
+                arrival_seq: seq,
+            })
+            seq += 1
+        }
+    }
+    // Order hot blobs by observed `read_seq` so warm builds fetch them in tight chunks.
+    hot_raw.sort_by { a, b =>
+        let c1: Ordering = cmp_i64(a.read_seq, b.read_seq)
+        if c1 != .Equal { return c1 }
+        cmp_str(a.digest, b.digest)
+    }
+    let hot_chunks: Vec<PlannedChunk> = []
+    let cur_hot: Vec<StagedBlob> = []
+    let cur_hot_bytes: u64 = 0
+    for hb in hot_raw {
+        let sb: StagedBlob = StagedBlob {
+            kind: hb.kind.clone(),
+            digest: hb.digest.clone(),
+            size: hb.size,
+            cohort: hb.cohort.clone(),
+            action_id: 0,
+            arrival_seq: 0,
+        }
+        if sb.size >= cfg.large_blob_bytes {
+            if cur_hot.len() > 0 {
+                hot_chunks.push(make_chunk("_hot", 1, cur_hot.view_of()))
+                cur_hot.clear()
+                cur_hot_bytes = 0
+            }
+            let single: Vec<StagedBlob> = [sb]
+            hot_chunks.push(make_chunk("_hot", 1, single.view_of()))
+        } else {
+            if cur_hot.len() > 0 && cur_hot_bytes + sb.size > cfg.target_chunk_bytes {
+                hot_chunks.push(make_chunk("_hot", 1, cur_hot.view_of()))
+                cur_hot.clear()
+                cur_hot_bytes = 0
+            }
+            cur_hot_bytes += sb.size
+            cur_hot.push(move sb)
+        }
+    }
+    if cur_hot.len() > 0 {
+        hot_chunks.push(make_chunk("_hot", 1, cur_hot.view_of()))
+    }
+    let hot_packs: Vec<PlannedPack> = plan_packs(move hot_chunks, cfg, 1)
+    let cold_chunks: Vec<PlannedChunk> = plan_chunks(cold_staged.view_of(), cfg, 0)
+    let cold_packs: Vec<PlannedPack> = plan_packs(move cold_chunks, cfg, 0)
+    CompactionPlan {
+        source_pack_ids: small_ids,
+        hot_packs,
+        cold_packs,
+        dropped_dead_blobs: dropped,
+    }
+}

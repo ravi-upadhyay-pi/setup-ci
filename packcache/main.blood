@@ -1,0 +1,149 @@
+/// CLI entrypoint: the action's `main` and `post` hooks and the REAPI cache proxy (`serve`).
+namespace packcache
+
+/// Subcommands of the `packcache` binary.
+@derive(cli.Command)
+priv enum Command {
+    @cli.Command(help: "Install tools, start the cache daemons and configure Buck2 (action `main` hook)")
+    Main {
+        @cli.Command(positional: true, help: "Directory of the action, holding `platform/`")
+        action_dir: str,
+    },
+    @cli.Command(help: "Save the cache and stop the daemons started by `main` (action `post` hook)")
+    Post,
+    @cli.Command(help: "Run the REAPI cache proxy")
+    Serve {
+        @cli.Command(help: "Loopback port to listen on")
+        port: u16,
+        @cli.Command(help: "Directory for the index and blob files")
+        work_dir: str,
+        @cli.Command(help: "Prefix of every cache key")
+        key_prefix: str,
+        @cli.Command(help: "Salt separating incompatible caches")
+        version_salt: str,
+        @cli.Command(help: "Upload new blobs on `/_flush`")
+        writable: bool,
+    },
+}
+
+/// Runs the proxy until a termination signal, returning the process exit status.
+priv fn run_proxy(port: u16, move config: EngineConfig) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let engine: Engine = try {
+        Engine.new(move config)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("packcache: failed to initialize engine: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    defer Engine.release(move engine)
+    // Restore index.sqlite before binding so readiness guarantees a warm SQLite index.
+    engine.restore_index()
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(proxy_server_config(port))?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("packcache: failed to bind port ${port}: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    defer http.ServerHandle.release(move handle)
+    let bound_port: u16 = srv.port()
+    let signals_res: Result<std.sys.SignalWatcher, std.sys.IoError> =
+        try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])
+    let signals: std.sys.SignalWatcher = match move signals_res {
+        .Ok(sig) => move sig,
+        .Err(e) => {
+            http.BoundServer.close(move srv)
+            std.sys.Stdio.eprintln("packcache: failed to watch signals: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    defer { signals.close() ?? () }
+    let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> =
+        try http.WorkerPool.new(proxy_worker_config())
+    let pool: http.WorkerPool = match move pool_res {
+        .Ok(p) => move p,
+        .Err(e) => {
+            http.BoundServer.close(move srv)
+            std.sys.Stdio.eprintln("packcache: failed to create worker pool: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    defer http.WorkerPool.release(move pool)
+    provide {
+        http.SseHub.None,
+        http.Ticker.None,
+        http.PipeLane.None,
+        LiveProxyRuntime(engine),
+        ProxyWorkerHandler,
+        ProxyExchange,
+    } {
+        let run_ok: bool = scope {
+            let t_pool = fork { pool.run() }
+            defer pool.close()
+            let srv_ok: bool = provide { http.WorkerLane.FromPool(pool) } {
+                std.sys.Stdio.eprintln("packcache: listening on http://127.0.0.1:${bound_port}")
+                try {
+                    srv.run_on_signals(signals)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("packcache: server exited with I/O error")
+                        false
+                    },
+                    _ => {
+                        std.sys.Stdio.eprintln("packcache: route conflict")
+                        false
+                    },
+                }
+            }
+            pool.close()
+            std.tasks.Task.join_ok(move t_pool)
+            srv_ok
+        }
+        if run_ok { 0u8 } else { 1u8 }
+    }
+}
+
+/// Returns whether `command` talks to plain-HTTP or private addresses: the hooks reach the loopback
+/// daemons, and the proxy does so only when the cache service itself is plain HTTP.
+priv fn uses_plain_http(command: Command) -> bool needs { std.sys.Env } {
+    match command {
+        .Serve { .. } => gha_config_from_env("", "").results_url.starts_with("http://"),
+        _ => true,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let command: Command = try {
+            cli.parse<Command>(std.os.args())?
+        } catch {
+            usage => return cli.report(move usage),
+        }
+        let is_plain: bool = uses_plain_http(command)
+        let client_config: http.ClientReactorConfig = http.ClientReactorConfig.default()
+            .with_allow_http(is_plain)
+            .with_allow_private_ips(is_plain)
+        provide { http.Client.Reactor(client_config) } {
+            match command {
+                .Main { action_dir } => run_main(action_dir),
+                .Post => run_post(),
+                .Serve { port, work_dir, key_prefix, version_salt, writable } => {
+                    let gha: GhaCacheConfig = gha_config_from_env(key_prefix, version_salt)
+                    run_proxy(port, EngineConfig { gha, work_dir: work_dir.clone(), writable })
+                },
+            }
+        }
+    }
+}

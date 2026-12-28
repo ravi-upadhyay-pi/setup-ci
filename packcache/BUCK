@@ -1,0 +1,86 @@
+load("@rules_blood//buck2:defs.bzl", "blood_binary", "blood_library", "blood_lint", "blood_lint_fix", "blood_test")
+
+_PACKCACHE_SRCS = [
+    "telemetry.blood",
+    "reapi.blood",
+    "planner.blood",
+    "index.blood",
+    "gha_cache.blood",
+    "engine.blood",
+    "server.blood",
+    "setup.blood",
+]
+
+_PACKCACHE_DEPS = [
+    "@rules_blood//pkgs:bsqlite",
+    "@rules_blood//pkgs:http",
+    "@rules_blood//pkgs:lz4",
+    "@rules_blood//pkgs:proto",
+]
+
+_PACKCACHE_CAPS = ["Clock", "Env", "Fs", "Net", "Process", "Random", "Scheduler", "Stdio"]
+
+_PACKCACHE_GRANTS = [
+    'Grant { via: ["http", "schedule"], caps: [.Clock] }',
+    'Grant { via: ["http", "tls"], caps: [.Fs] }',
+    'Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }',
+]
+
+blood_library(
+    name = "packcache_lib",
+    package_name = "packcache",
+    srcs = _PACKCACHE_SRCS,
+    caps = _PACKCACHE_CAPS,
+    deps = _PACKCACHE_DEPS,
+)
+
+blood_binary(
+    name = "packcache",
+    package_name = "packcache",
+    srcs = _PACKCACHE_SRCS + ["main.blood"],
+    caps = _PACKCACHE_CAPS,
+    entry = "packcache.main",
+    grants = _PACKCACHE_GRANTS,
+    release = True,
+    deps = _PACKCACHE_DEPS,
+    visibility = ["PUBLIC"],
+)
+
+blood_lint(
+    name = "packcache_lint",
+    package_name = "packcache",
+    srcs = _PACKCACHE_SRCS + ["main.blood"],
+    caps = _PACKCACHE_CAPS,
+    dead = True,
+    entries = ["packcache.main"],
+    grants = _PACKCACHE_GRANTS,
+    deps = _PACKCACHE_DEPS,
+)
+
+blood_lint_fix(
+    name = "packcache_lint_fix",
+    package_name = "packcache",
+    srcs = _PACKCACHE_SRCS + ["main.blood"],
+    caps = _PACKCACHE_CAPS,
+    grants = _PACKCACHE_GRANTS,
+    deps = _PACKCACHE_DEPS,
+)
+
+[
+    blood_test(
+        name = "{}_test".format(name),
+        package_name = "packcache",
+        srcs = _PACKCACHE_SRCS + helpers + ["{}_tests.blood".format(name)],
+        caps = _PACKCACHE_CAPS,
+        grants = _PACKCACHE_GRANTS,
+        deps = _PACKCACHE_DEPS,
+    )
+    for name, helpers in {
+        "engine": ["mock_gha_tests.blood"],
+        "gha_cache": ["mock_gha_tests.blood"],
+        "index": [],
+        "planner": [],
+        "reapi": [],
+        "setup": ["mock_gha_tests.blood"],
+    }.items()
+]

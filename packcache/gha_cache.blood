@@ -1,0 +1,497 @@
+/// GitHub Actions Cache v2 Twirp client, Azure Blob Storage upload/range-download helpers, and
+/// single-file executable caching.
+namespace packcache
+
+/// Maximum payload uploaded in a single Azure `Put Blob` request before switching to
+/// `Put Block` + `Put Block List`.
+priv const AZURE_SINGLE_SHOT_MAX_BYTES: u64 = 32 * 1024 * 1024
+
+/// Block size used when uploading packfiles larger than `AZURE_SINGLE_SHOT_MAX_BYTES`.
+priv const AZURE_BLOCK_SIZE_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum retries for transient 5xx or transport errors against Twirp or Azure Blob Storage.
+priv const MAX_HTTP_ATTEMPTS: u64 = 3
+
+/// Maximum size accepted when restoring a cached tool executable.
+priv const MAX_TOOL_BYTES: u64 = 1024 * 1024 * 1024
+
+/// File mode of installed executables (0755).
+priv const EXECUTABLE_MODE: u32 = 493u32
+
+/// Configuration for talking to the GitHub Actions Cache v2 Twirp service.
+@derive(std.Eq, std.Show)
+pub struct GhaCacheConfig {
+    pub results_url: str
+    pub runtime_token: str
+    pub key_prefix: str
+    pub version: str
+}
+
+/// Delta counters emitted by Twirp operations for telemetry accounting.
+@derive(Copy, std.Eq, std.Show)
+pub struct TwirpStats {
+    pub calls: u64 = 0
+    pub rate_limited: u64 = 0
+}
+
+/// Successful lookup result from `GetCacheEntryDownloadURL`.
+@derive(std.Eq, std.Show)
+pub struct DownloadLookup {
+    pub signed_url: str
+    pub matched_key: str
+}
+
+/// Outcome of uploading a cache entry to GitHub Actions Cache v2.
+@derive(Copy, std.Eq, std.Show)
+pub struct UploadOutcome {
+    pub already_exists: bool
+    pub bytes: u64
+}
+
+/// Error returned by GitHub Cache v2 Twirp calls, Azure Blob Storage calls, or cached-file I/O.
+@derive(std.Eq, std.Show)
+pub enum CacheError {
+    NotFound,
+    AlreadyExists,
+    RateLimited,
+    Http { status: u16, detail: str },
+    Transport { detail: str },
+    Protocol { detail: str },
+    File { error: std.sys.IoError },
+}
+
+/// Computes the deterministic 64-char hex cache `version` string expected by GitHub Cache v2.
+pub fn compute_cache_version(salt: str) -> str {
+    let input: str = "packcache-v1|${salt}"
+    std.enc.hex_32(std.crypto.sha256(input))
+}
+
+/// Strips any trailing `/` characters from a base URL before joining a Twirp path.
+priv fn trim_trailing_slash(url: str) -> str {
+    let end: u64 = url.len()
+    while end > 0 && url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    url[0..end].clone()
+}
+
+/// Encodes a JSON string value with proper escaping using `std.json.encode<str>`.
+priv fn json_str(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+/// Reads a string field accepting either proto `snake_case` or JSON `camelCase` naming.
+priv fn cursor_opt_str_either(c: std.json.Cursor, snake: str, camel: str) -> Option<str> fails { std.json.Bad } {
+    if c.opt_str(snake)? is .Some(v) {
+        return .Some(v)
+    }
+    c.opt_str(camel)?
+}
+
+priv fn is_retryable_status(status: u16) -> bool {
+    status == 408u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+priv fn retry_backoff(attempt: u64) needs { std.sys.Clock } {
+    let ms: i64 = if attempt == 0 { 250 } else { 750 }
+    std.time.sleep(std.time.millis(ms))
+}
+
+priv fn build_twirp_request(cfg: GhaCacheConfig, url: str, body_json: str) -> http.ClientRequest fails { CacheError } {
+    let base: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 60_000, idle_ms: 30_000 })
+        .with_max_response_bytes(4 * 1024 * 1024)
+    try {
+        let with_ua: http.ClientRequest = base.with_header("User-Agent", "packcache/0.1")?
+        if cfg.runtime_token.len() > 0 {
+            with_ua.with_bearer(cfg.runtime_token)?
+        } else {
+            with_ua
+        }
+    } catch {
+        e => fail CacheError.Protocol { detail: "invalid twirp header: ${std.text.show(e)}" },
+    }
+}
+
+/// Drops everything from the first `?` or `#` of `text`, which removes the SAS token of a signed URL.
+pub fn strip_query(text: str) -> str {
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) != '?' && text.byte(end) != '#' {
+        end += 1
+    }
+    text[0..end].clone()
+}
+
+/// Describes `err` without URL queries, so signed URLs never reach logs. The failure's own text is
+/// cut too, because some variants (`InvalidUrl`, `Downgrade`, `BadRedirect`) quote a URL in it.
+pub fn redact_client_error(err: http.ClientError) -> str {
+    match err {
+        http.ClientError.Request { method, url, kind } =>
+            "${http.method_name(method)} ${strip_query(url)}: ${strip_query(std.text.show(kind))}",
+        http.ClientError.Response { method, url, status, kind, .. } =>
+            "${http.method_name(method)} ${strip_query(url)}: HTTP ${status} ${strip_query(std.text.show(kind))}",
+    }
+}
+
+/// Sends `req`, retrying transport errors and transient 408/5xx statuses with bounded backoff, and
+/// returns the final response whatever its status. `attempts` counts every request sent.
+priv fn execute_with_retry(
+    req: http.ClientRequest,
+    mut attempts: u64,
+) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { CacheError } {
+    let attempt: u64 = 0
+    loop {
+        attempts += 1
+        let is_last: bool = attempt + 1 >= MAX_HTTP_ATTEMPTS
+        let res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+        match move res {
+            .Ok(resp) => {
+                if is_last || !is_retryable_status(resp.status) {
+                    return resp
+                }
+            },
+            .Err(err) => {
+                if is_last {
+                    fail CacheError.Transport { detail: redact_client_error(err) }
+                }
+            },
+        }
+        retry_backoff(attempt)
+        attempt += 1
+    }
+}
+
+priv fn is_success(status: u16) -> bool {
+    status >= 200u16 && status < 300u16
+}
+
+priv fn body_text(resp: http.ClientResponse) -> str {
+    (try std.text.from_utf8_slice(resp.body.view_of())).ok() ?? ""
+}
+
+/// Maps a non-success Azure Blob response to `CacheError`, reporting 404/410 as `NotFound`.
+priv fn azure_error(resp: http.ClientResponse) -> CacheError {
+    if resp.status == 404u16 || resp.status == 410u16 {
+        return CacheError.NotFound
+    }
+    CacheError.Http { status: resp.status, detail: body_text(resp) }
+}
+
+/// Executes a Twirp JSON RPC against `github.actions.results.api.v1.CacheService`.
+priv fn twirp_post(
+    cfg: GhaCacheConfig,
+    method: str,
+    body_json: str,
+    mut stats: TwirpStats,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { CacheError } {
+    let base: str = trim_trailing_slash(cfg.results_url)
+    let url: str = "${base}/twirp/github.actions.results.api.v1.CacheService/${method}"
+    let req: http.ClientRequest = build_twirp_request(cfg, url, body_json)?
+    let resp: http.ClientResponse = execute_with_retry(req, mut stats.calls)?
+    if is_success(resp.status) {
+        return resp.body
+    }
+    if resp.status == 429u16 {
+        stats.rate_limited += 1
+        fail CacheError.RateLimited
+    }
+    let text: str = body_text(resp)
+    if resp.status == 409u16 || text.contains("already_exists") || text.contains("already exists") {
+        fail CacheError.AlreadyExists
+    }
+    fail CacheError.Http { status: resp.status, detail: text }
+}
+
+/// Resolves a signed Azure Blob download URL for `key` (or the latest match among `restore_keys`).
+pub fn get_download_url(
+    cfg: GhaCacheConfig,
+    key: str,
+    restore_keys: [str],
+    mut stats: TwirpStats,
+) -> Option<DownloadLookup> needs { http.Client, std.sys.Clock } fails { CacheError } {
+    let body: str = "{\"key\":${json_str(key)},\"version\":${json_str(cfg.version)}"
+    if restore_keys.len() > 0 {
+        body.push(",\"restore_keys\":[")
+        for i in 0..restore_keys.len() {
+            if i > 0 { body.push(",") }
+            body.push(json_str(restore_keys[i]))
+        }
+        body.push("]")
+    }
+    body.push("}")
+    let raw: Vec<u8> = twirp_post(cfg, "GetCacheEntryDownloadURL", body, mut stats)?
+    let cur: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let ok: bool = try {
+        cur.bool_or("ok", false)?
+    } catch {
+        e => fail CacheError.Protocol { detail: std.text.show(e) },
+    }
+    if !ok {
+        return .None
+    }
+    let signed_url: str = try {
+        cursor_opt_str_either(cur, "signed_download_url", "signedDownloadUrl")? ?? ""
+    } catch {
+        e => fail CacheError.Protocol { detail: std.text.show(e) },
+    }
+    if signed_url.len() == 0 {
+        return .None
+    }
+    let matched_key: str = try {
+        cursor_opt_str_either(cur, "matched_key", "matchedKey")? ?? key.clone()
+    } catch {
+        std.json.Bad { .. } => key.clone(),
+    }
+    .Some(DownloadLookup { signed_url, matched_key })
+}
+
+/// Reserves a new cache entry and returns its signed Azure Blob upload URL.
+priv fn create_cache_entry(
+    cfg: GhaCacheConfig,
+    key: str,
+    mut stats: TwirpStats,
+) -> str needs { http.Client, std.sys.Clock } fails { CacheError } {
+    let body: str = "{\"key\":${json_str(key)},\"version\":${json_str(cfg.version)}}"
+    let raw: Vec<u8> = twirp_post(cfg, "CreateCacheEntry", body, mut stats)?
+    let cur: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let ok: bool = try {
+        cur.bool_or("ok", false)?
+    } catch {
+        e => fail CacheError.Protocol { detail: std.text.show(e) },
+    }
+    if !ok {
+        let msg: str = (try cur.str_or("message", "")).ok() ?? ""
+        if msg.contains("already") || msg.contains("reserved") {
+            fail CacheError.AlreadyExists
+        }
+        fail CacheError.Protocol { detail: "CreateCacheEntry failed: ${msg}" }
+    }
+    let url: str = try {
+        cursor_opt_str_either(cur, "signed_upload_url", "signedUploadUrl")? ?? ""
+    } catch {
+        e => fail CacheError.Protocol { detail: std.text.show(e) },
+    }
+    if url.len() == 0 {
+        fail CacheError.Protocol { detail: "CreateCacheEntry returned empty signed_upload_url" }
+    }
+    url
+}
+
+/// Commits an uploaded Azure Blob cache entry with the Twirp control plane.
+priv fn finalize_cache_entry(
+    cfg: GhaCacheConfig,
+    key: str,
+    size_bytes: u64,
+    mut stats: TwirpStats,
+) needs { http.Client, std.sys.Clock } fails { CacheError } {
+    let size_text: str = "${size_bytes}"
+    let body: str = "{\"key\":${json_str(key)},\"size_bytes\":${json_str(size_text)},\"version\":${json_str(cfg.version)}}"
+    let raw: Vec<u8> = twirp_post(cfg, "FinalizeCacheEntryUpload", body, mut stats)?
+    let cur: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let ok: bool = try {
+        cur.bool_or("ok", false)?
+    } catch {
+        e => fail CacheError.Protocol { detail: std.text.show(e) },
+    }
+    if !ok {
+        let msg: str = (try cur.str_or("message", "")).ok() ?? ""
+        fail CacheError.Protocol { detail: "FinalizeCacheEntryUpload failed: ${msg}" }
+    }
+}
+
+/// Formats a fixed 9-byte ASCII block identifier and base64-encodes it (12 alphanumeric chars,
+/// no padding or URL-unsafe symbols).
+priv fn azure_block_id(idx: u64) -> str {
+    let raw: str = std.text.with_capacity(9)
+    raw.push("b")
+    let digits: [u8; 8] = [48u8; 8]
+    let v: u64 = idx
+    let pos: u64 = 8
+    while pos > 0 {
+        pos -= 1
+        digits[pos] = (48u64 + (v % 10u64)).to_u8()
+        v = v / 10u64
+    }
+    for d in digits {
+        let one: [u8; 1] = [d]
+        let s: str = (try std.text.from_utf8_slice(one)).ok() ?? "0"
+        raw.push(s)
+    }
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+priv fn append_query_param(url: str, query: str) -> str {
+    if url.contains("?") {
+        "${url}&${query}"
+    } else {
+        "${url}?${query}"
+    }
+}
+
+priv fn put_with_retry(
+    url: str,
+    content_type: str,
+    blob_type: Option<str>,
+    data: [u8],
+) needs { http.Client, std.sys.Clock } fails { CacheError } {
+    let base: http.ClientRequest = http.ClientRequest.put(url)
+        .with_bytes_body(data.to_vec())
+        .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 60_000, total_ms: 180_000, idle_ms: 60_000 })
+        .with_max_response_bytes(1024 * 1024)
+    let req: http.ClientRequest = try {
+        let typed: http.ClientRequest = base.with_header("Content-Type", content_type)?
+        match blob_type {
+            .Some(bt) => typed.with_header("x-ms-blob-type", bt)?,
+            .None => typed,
+        }
+    } catch {
+        e => fail CacheError.Protocol { detail: std.text.show(e) },
+    }
+    let attempts: u64 = 0
+    let resp: http.ClientResponse = execute_with_retry(req, mut attempts)?
+    if !is_success(resp.status) {
+        fail azure_error(resp)
+    }
+}
+
+/// Uploads `data` directly to a signed Azure BlockBlob URL, using single-shot `Put Blob`
+/// up to 32 MiB and `Put Block` + `Put Block List` for larger payloads.
+pub fn azure_upload_bytes(signed_url: str, data: [u8]) needs { http.Client, std.sys.Clock } fails { CacheError } {
+    if data.len() <= AZURE_SINGLE_SHOT_MAX_BYTES {
+        put_with_retry(signed_url, "application/octet-stream", .Some("BlockBlob"), data)?
+        return ()
+    }
+    let block_ids: Vec<str> = []
+    let off: u64 = 0
+    let idx: u64 = 0
+    while off < data.len() {
+        let end: u64 = std.num.min<u64>(off + AZURE_BLOCK_SIZE_BYTES, data.len())
+        let bid: str = azure_block_id(idx)
+        let block_url: str = append_query_param(signed_url, "comp=block&blockid=${bid}")
+        put_with_retry(block_url, "application/octet-stream", .None, data[off..end])?
+        block_ids.push(bid)
+        off = end
+        idx += 1
+    }
+    let xml: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>"
+    for bid in block_ids {
+        xml.push("<Latest>${bid}</Latest>")
+    }
+    xml.push("</BlockList>")
+    let commit_url: str = append_query_param(signed_url, "comp=blocklist")
+    put_with_retry(commit_url, "application/xml", .None, xml)?
+}
+
+/// Reserves, uploads, and finalizes a cache entry; returns `already_exists: true` without
+/// failing when an identical content-addressed key was already saved by another run.
+pub fn upload_cache_entry(
+    cfg: GhaCacheConfig,
+    key: str,
+    data: [u8],
+    mut stats: TwirpStats,
+) -> UploadOutcome needs { http.Client, std.sys.Clock } fails { CacheError } {
+    let signed_url: str = try {
+        create_cache_entry(cfg, key, mut stats)?
+    } catch {
+        CacheError.AlreadyExists => return UploadOutcome { already_exists: true, bytes: 0 },
+        e => fail e,
+    }
+    azure_upload_bytes(signed_url, data)?
+    finalize_cache_entry(cfg, key, data.len(), mut stats)?
+    UploadOutcome { already_exists: false, bytes: data.len() }
+}
+
+priv fn azure_get_request(signed_url: str, max_bytes: u64) -> http.ClientRequest {
+    http.ClientRequest.get(signed_url)
+        .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 30_000, total_ms: 120_000, idle_ms: 30_000 })
+        .with_max_response_bytes(max_bytes)
+}
+
+/// Downloads `[offset, offset + length)` from a signed Azure Blob URL via `Range: bytes=start-end`.
+/// Fails with `CacheError.NotFound` on HTTP 404/410 so callers can self-heal evicted packs.
+pub fn azure_download_range(
+    signed_url: str,
+    offset: u64,
+    length: u64,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { CacheError } {
+    if length == 0 {
+        return []
+    }
+    let max_resp: u64 = std.num.max<u64>(length + 65_536, 256 * 1024 * 1024)
+    let req: http.ClientRequest = try {
+        azure_get_request(signed_url, max_resp).with_header("Range", "bytes=${offset}-${offset + length - 1}")?
+    } catch {
+        e => fail CacheError.Protocol { detail: std.text.show(e) },
+    }
+    let attempts: u64 = 0
+    let resp: http.ClientResponse = execute_with_retry(req, mut attempts)?
+    if resp.status == 206u16 {
+        return resp.body
+    }
+    if resp.status != 200u16 {
+        fail azure_error(resp)
+    }
+    // The server ignored `Range:` and sent the whole blob.
+    if offset + length > resp.body.len() {
+        fail CacheError.Protocol { detail: "range response shorter than expected (${resp.body.len()} B)" }
+    }
+    resp.body.slice(offset, offset + length)
+}
+
+/// Downloads a full blob (such as `index.sqlite`) from a signed Azure Blob URL.
+pub fn azure_download_full(
+    signed_url: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { CacheError } {
+    let attempts: u64 = 0
+    let resp: http.ClientResponse = execute_with_retry(azure_get_request(signed_url, max_bytes), mut attempts)?
+    if !is_success(resp.status) {
+        fail azure_error(resp)
+    }
+    resp.body
+}
+
+/// Atomically writes `bytes` to `dest` as an executable (mode 0755).
+pub fn install_executable(dest: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file: std.sys.AtomicFile = std.sys.AtomicFile.create(dest, EXECUTABLE_MODE)?
+    let written: Result<(), std.sys.IoError> = try file.write_all(bytes)
+    if written is .Err(e) {
+        std.sys.AtomicFile.abort(move file)
+        fail e
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+/// Restores the executable saved under exactly `key` into `dest`; returns `false` on a cache miss.
+pub fn restore_file(
+    cfg: GhaCacheConfig,
+    key: str,
+    dest: str,
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs } fails { CacheError } {
+    let no_restore_keys: Vec<str> = []
+    let stats: TwirpStats = TwirpStats {}
+    let .Some(lookup) = get_download_url(cfg, key, no_restore_keys.view_of(), mut stats)? else { return false }
+    let bytes: Vec<u8> = azure_download_full(lookup.signed_url, MAX_TOOL_BYTES)?
+    try {
+        install_executable(dest, bytes.view_of())?
+    } catch {
+        error => fail CacheError.File { error },
+    }
+    true
+}
+
+/// Saves the file at `src` under `key`; an entry already saved by a concurrent job is not an error.
+pub fn save_file(
+    cfg: GhaCacheConfig,
+    key: str,
+    src: str,
+) -> UploadOutcome needs { http.Client, std.sys.Clock, std.sys.Fs } fails { CacheError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        error => fail CacheError.File { error },
+    }
+    let stats: TwirpStats = TwirpStats {}
+    upload_cache_entry(cfg, key, bytes.view_of(), mut stats)?
+}

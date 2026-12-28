@@ -1,0 +1,218 @@
+/// HTTP/1.1 proxy server fronting `Engine` for `bazel-remote --http_proxy.url`.
+///
+/// Zero-I/O in-memory routes (`/_health`, `GET`/`HEAD`/`PUT /ac/*`, and `HEAD /cas(.v2)/*`)
+/// execute directly inline on the reactor thread so bursty `FindMissingBlobs` / AC lookups
+/// never consume worker queue slots. Disk/network routes (`GET`/`PUT /cas(.v2)/*`, `/_flush`)
+/// offload to a generously queued `WorkerPool` (`max_in_flight: 4096`) so concurrent
+/// `bazel-remote` fetches run in parallel without 503 shedding.
+namespace packcache
+
+/// Maximum HTTP request/response payload supported for single large CAS blobs (256 MiB).
+priv const MAX_BLOB_HTTP_BYTES: u64 = 256 * 1024 * 1024
+
+/// Maximum HTTP request body accepted for inline `PUT /ac/*` ActionResult protobufs (16 MiB).
+priv const MAX_AC_HTTP_BYTES: u64 = 16 * 1024 * 1024
+
+/// Route identifiers wired between `ProxyExchange` and `ProxyWorkerHandler`.
+priv const ROUTE_HEALTH: u32 = 1u32
+priv const ROUTE_GET_AC: u32 = 2u32
+priv const ROUTE_PUT_AC: u32 = 3u32
+priv const ROUTE_HEAD_CAS: u32 = 4u32
+priv const ROUTE_GET_CAS: u32 = 5u32
+priv const ROUTE_PUT_CAS: u32 = 6u32
+priv const ROUTE_HEAD_CAS_V2: u32 = 7u32
+priv const ROUTE_GET_CAS_V2: u32 = 8u32
+priv const ROUTE_PUT_CAS_V2: u32 = 9u32
+priv const ROUTE_FLUSH: u32 = 10u32
+
+/// Shareable service bridging both the reactor thread and worker pool to `Engine`.
+pub shareable service ProxyRuntime {
+    fn get_ac(digest: str) -> Option<Vec<u8>>
+    fn head_ac(digest: str) -> Option<u64>
+    fn put_ac(digest: str, move data: Vec<u8>)
+    fn get_cas(kind: str, digest: str) -> Option<Vec<u8>>
+    fn head_cas(kind: str, digest: str) -> Option<u64>
+    fn put_cas(kind: str, digest: str, data: [u8]) -> bool
+    fn flush() -> TelemetrySummary
+}
+
+/// Live `ProxyRuntime` layer backed by a borrowed `Engine`, which the caller releases after the
+/// server scope exits.
+pub layer LiveProxyRuntime(engine: Engine): ProxyRuntime
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn get_ac(digest: str) -> Option<Vec<u8>> {
+        engine.get_ac(digest)
+    }
+
+    fn head_ac(digest: str) -> Option<u64> {
+        engine.head_ac(digest)
+    }
+
+    fn put_ac(digest: str, move data: Vec<u8>) {
+        engine.put_ac(digest, move data)
+    }
+
+    fn get_cas(kind: str, digest: str) -> Option<Vec<u8>> {
+        engine.get_cas(kind, digest)
+    }
+
+    fn head_cas(kind: str, digest: str) -> Option<u64> {
+        engine.head_cas(kind, digest)
+    }
+
+    fn put_cas(kind: str, digest: str, data: [u8]) -> bool {
+        (try engine.put_cas(kind, digest, data)).is_ok()
+    }
+
+    fn flush() -> TelemetrySummary {
+        let summary: TelemetrySummary = engine.flush()
+        std.sys.Stdio.eprintln(summary.format_report())
+        summary
+    }
+}
+
+priv fn sized_head_response(len: u64) -> http.Response {
+    http.Response {
+        status: 200u16,
+        content_type: "application/octet-stream",
+        headers: "",
+        body: http.Body.SizedEmpty(len),
+    }
+}
+
+priv fn octet_response(move bytes: Vec<u8>) -> http.Response {
+    http.Response.bytes(200u16, move bytes)
+}
+
+/// Dispatches offloaded disk/network HTTP proxy routes concurrently across the `WorkerPool`.
+pub layer ProxyWorkerHandler: http.WorkerHandler needs { ProxyRuntime } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match meta.route_id {
+            5u32 => {
+                let .Some(hash) = req.param(0) else { return http.Outcome.Reply(http.Response.status(400u16)) }
+                match ProxyRuntime.get_cas("cas", hash) {
+                    .Some(bytes) => http.Outcome.Reply(octet_response(move bytes)),
+                    .None => http.Outcome.Reply(http.Response.status(404u16)),
+                }
+            },
+            6u32 => {
+                let .Some(hash) = req.param(0) else { return http.Outcome.Reply(http.Response.status(400u16)) }
+                if ProxyRuntime.put_cas("cas", hash, req.body_bytes()) {
+                    http.Outcome.Reply(http.Response.empty(200u16))
+                } else {
+                    http.Outcome.Reply(http.Response.status(500u16))
+                }
+            },
+            8u32 => {
+                let .Some(hash) = req.param(0) else { return http.Outcome.Reply(http.Response.status(400u16)) }
+                match ProxyRuntime.get_cas("cas.v2", hash) {
+                    .Some(bytes) => http.Outcome.Reply(octet_response(move bytes)),
+                    .None => http.Outcome.Reply(http.Response.status(404u16)),
+                }
+            },
+            9u32 => {
+                let .Some(hash) = req.param(0) else { return http.Outcome.Reply(http.Response.status(400u16)) }
+                if ProxyRuntime.put_cas("cas.v2", hash, req.body_bytes()) {
+                    http.Outcome.Reply(http.Response.empty(200u16))
+                } else {
+                    http.Outcome.Reply(http.Response.status(500u16))
+                }
+            },
+            10u32 => {
+                let summary: TelemetrySummary = ProxyRuntime.flush()
+                http.Outcome.Reply(http.Response.json<TelemetrySummary>(200u16, summary))
+            },
+            _ => http.Outcome.Reply(http.Response.status(404u16)),
+        }
+    }
+}
+
+/// Reactor-thread `http.Exchange` defining the proxy route table and serving fast
+/// in-memory AC and CAS-existence routes inline without consuming worker queue slots.
+pub layer ProxyExchange: http.Exchange needs { ProxyRuntime } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let put_plan: http.BodyPlan = http.BodyPlan.Worker { max_bytes: Option.Some(MAX_BLOB_HTTP_BYTES) }
+        let get_plan: http.BodyPlan = http.BodyPlan.Worker { max_bytes: Option.Some(65_536u64) }
+        let ac_put_plan: http.BodyPlan = http.BodyPlan.Buffer { max_bytes: Option.Some(MAX_AC_HTTP_BYTES) }
+        b.add_with_plan(http.Method.Get, "/_health", ROUTE_HEALTH, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/ac/{hash}", ROUTE_GET_AC, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Put, "/ac/{hash}", ROUTE_PUT_AC, ac_put_plan)?
+        b.add_with_plan(http.Method.Head, "/cas/{hash}", ROUTE_HEAD_CAS, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/cas/{hash}", ROUTE_GET_CAS, get_plan)?
+        b.add_with_plan(http.Method.Put, "/cas/{hash}", ROUTE_PUT_CAS, put_plan)?
+        b.add_with_plan(http.Method.Head, "/cas.v2/{hash}", ROUTE_HEAD_CAS_V2, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/cas.v2/{hash}", ROUTE_GET_CAS_V2, get_plan)?
+        b.add_with_plan(http.Method.Put, "/cas.v2/{hash}", ROUTE_PUT_CAS_V2, put_plan)?
+        b.add_with_plan(http.Method.Post, "/_flush", ROUTE_FLUSH, get_plan)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match meta.route_id {
+            1u32 => http.Outcome.Reply(http.Response.text(200u16, "ok\n")),
+            2u32 => {
+                let .Some(hash) = req.param(0) else { return http.Outcome.Reply(http.Response.status(400u16)) }
+                if req.method() is http.Method.Head {
+                    match ProxyRuntime.head_ac(hash) {
+                        .Some(len) => http.Outcome.Reply(sized_head_response(len)),
+                        .None => http.Outcome.Reply(http.Response.status(404u16)),
+                    }
+                } else {
+                    match ProxyRuntime.get_ac(hash) {
+                        .Some(bytes) => http.Outcome.Reply(octet_response(move bytes)),
+                        .None => http.Outcome.Reply(http.Response.status(404u16)),
+                    }
+                }
+            },
+            3u32 => {
+                let .Some(hash) = req.param(0) else { return http.Outcome.Reply(http.Response.status(400u16)) }
+                let raw: [u8] = req.body_bytes()
+                let owned: Vec<u8> = Vec.with_capacity(raw.len())
+                for b in raw { owned.push(b) }
+                ProxyRuntime.put_ac(hash, move owned)
+                http.Outcome.Reply(http.Response.empty(200u16))
+            },
+            4u32 => {
+                let .Some(hash) = req.param(0) else { return http.Outcome.Reply(http.Response.status(400u16)) }
+                match ProxyRuntime.head_cas("cas", hash) {
+                    .Some(len) => http.Outcome.Reply(sized_head_response(len)),
+                    .None => http.Outcome.Reply(http.Response.status(404u16)),
+                }
+            },
+            7u32 => {
+                let .Some(hash) = req.param(0) else { return http.Outcome.Reply(http.Response.status(400u16)) }
+                match ProxyRuntime.head_cas("cas.v2", hash) {
+                    .Some(len) => http.Outcome.Reply(sized_head_response(len)),
+                    .None => http.Outcome.Reply(http.Response.status(404u16)),
+                }
+            },
+            _ => http.Outcome.Reply(http.Response.status(404u16)),
+        }
+    }
+}
+
+/// Builds a `ServerConfig` bound on loopback `port` with body limits sized for large CAS blobs.
+pub fn proxy_server_config(port: u16) -> http.ServerConfig {
+    let conn_cfg: http.Config = http.Config {
+        max_body: MAX_BLOB_HTTP_BYTES,
+        idle_ms: 120_000u64,
+        write_ms: 120_000u64,
+    }
+    http.ServerConfig {
+        addr: http.LOOPBACK,
+        port,
+        config: conn_cfg,
+        drain_ms: 5_000u64,
+    }
+}
+
+/// Builds a `WorkerConfig` bounded by the host task pool width with a high queue ceiling so
+/// bursty concurrent `bazel-remote` CAS transfers never shed 503.
+pub fn proxy_worker_config() -> http.WorkerConfig needs { std.tasks.Tasks } {
+    let max_w: u64 = http.WorkerPool.max_workers()
+    let workers: u64 = std.num.max<u64>(1u64, std.num.min<u64>(8u64, max_w))
+    http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: 4_096u64 },
+        workers,
+        max_response_bytes: MAX_BLOB_HTTP_BYTES,
+    }
+}

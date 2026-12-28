@@ -4,6 +4,23 @@ on:
   push:
     branches: [main]
 jobs:
+  # Builds, tests and lints `packcache` on every platform that `release.yml` publishes, with the same setup.
+  test-packcache:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, platform: linux-x64 }
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64 }
+          - { runner: macos-15, platform: darwin-arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./buck2
+        with:
+          cache-key-prefix: setup-ci-packcache-${{ matrix.platform }}
+      - run: buck2 build //packcache/...
+      - run: buck2 test //packcache/...
   # End-to-end cache test for repos using Buck2's built-in `prelude` cell.
   test-prelude-cache:
     runs-on: ubuntu-latest

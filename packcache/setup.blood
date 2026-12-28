@@ -1,0 +1,528 @@
+/// Setup and teardown behind the `setup-ci/buck2` action: installs Buck2 and `bazel-remote`, starts
+/// the loopback cache daemons, wires Buck2 to them, and saves the cache in the post hook.
+namespace packcache
+
+/// Loopback port of the packcache proxy (`packcache serve`).
+priv const PACKCACHE_PORT: u16 = 8982u16
+priv const PACKCACHE_URL: str = "http://127.0.0.1:8982"
+priv const PACKCACHE_LOG: str = "/tmp/packcache.log"
+priv const PACKCACHE_WORK_DIR: str = "/tmp/packcache"
+
+/// Loopback endpoints of `bazel-remote`: gRPC for Buck2's REAPI client, HTTP for health checks.
+priv const BAZEL_REMOTE_GRPC: str = "127.0.0.1:8980"
+priv const BAZEL_REMOTE_HTTP: str = "127.0.0.1:8981"
+priv const BAZEL_REMOTE_LOG: str = "/tmp/bazel-remote.log"
+priv const BAZEL_REMOTE_DIR: str = "/tmp/buck2-re-cache"
+
+/// Name of the helper cell directory staged into the Buck2 project root.
+priv const HELPER_CELL_DIR: str = ".buck2-ci-cache"
+
+/// Maximum decompressed size accepted for a downloaded `.zst` tool.
+priv const MAX_DECOMPRESSED_TOOL_BYTES: u64 = 1024 * 1024 * 1024
+
+/// Salt of the cache version shared by all tool executables.
+priv const TOOL_CACHE_SALT: str = "tools"
+
+/// How long each daemon may take to answer its health check.
+priv const DAEMON_READY_MS: u64 = 60_000
+
+/// User-facing setup failure, reported as a GitHub Actions `::error::` annotation.
+@derive(std.Eq, std.Show)
+pub struct SetupError {
+    pub message: str
+}
+
+/// Inputs of the action, read from `INPUT_*` and the runner's own environment variables.
+priv struct ActionInputs {
+    priv buck2_version: str
+    priv bazel_remote_version: str
+    priv cache_key_prefix: str
+    priv enable_cache: bool
+    priv save_cache: str
+    priv execution_platforms: str
+    priv max_cache_gb: str
+    priv working_directory: str
+    priv runner_os: str
+    priv runner_arch: str
+    priv bin_dir: str
+}
+
+/// The workflow event that triggered this run.
+@derive(std.Eq, std.Show)
+pub struct WorkflowEvent {
+    pub name: str
+    pub git_ref: str
+    pub default_branch: Option<str>
+}
+
+/// Release target names of one runner platform in each tool's download URLs.
+@derive(std.Eq, std.Show)
+pub struct ToolPlatform {
+    pub buck2: str
+    pub bazel_remote: str
+}
+
+/// One single-file executable to install, with its cache key and download location.
+@derive(std.Eq, std.Show)
+pub struct ToolSpec {
+    pub name: str
+    pub key: str
+    pub url: str
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value: str = (std.sys.Env.var(name) ?? "").trim()
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+priv fn read_inputs() -> ActionInputs needs { std.sys.Env } {
+    ActionInputs {
+        buck2_version: env_or("INPUT_BUCK2-VERSION", "2026-12-15"),
+        bazel_remote_version: env_or("INPUT_BAZEL-REMOTE-VERSION", "2.6.4"),
+        cache_key_prefix: env_or("INPUT_CACHE-KEY-PREFIX", "buck2-re"),
+        enable_cache: env_or("INPUT_ENABLE-CACHE", "true") == "true",
+        save_cache: env_or("INPUT_SAVE-CACHE", "default-branch"),
+        execution_platforms: env_or("INPUT_EXECUTION-PLATFORMS", "auto"),
+        max_cache_gb: env_or("INPUT_MAX-CACHE-GB", "4"),
+        working_directory: env_or("INPUT_WORKING-DIRECTORY", "."),
+        runner_os: env_or("RUNNER_OS", "Linux"),
+        runner_arch: env_or("RUNNER_ARCH", "X64"),
+        bin_dir: "${env_or("HOME", "")}/.local/bin",
+    }
+}
+
+/// Builds the cache client configuration from the credentials GitHub gives to JavaScript actions.
+pub fn gha_config_from_env(key_prefix: str, version_salt: str) -> GhaCacheConfig needs { std.sys.Env } {
+    GhaCacheConfig {
+        results_url: env_or("ACTIONS_RESULTS_URL", ""),
+        runtime_token: env_or("ACTIONS_RUNTIME_TOKEN", ""),
+        key_prefix: key_prefix.clone(),
+        version: compute_cache_version(version_salt),
+    }
+}
+
+/// Decides whether this run uploads cache updates, given the `save-cache` mode.
+pub fn should_save_cache(mode: str, event: WorkflowEvent) -> bool fails { SetupError } {
+    if mode == "always" || mode == "never" {
+        return mode == "always"
+    }
+    if mode != "default-branch" {
+        fail SetupError { message: "save-cache must be 'default-branch', 'always', or 'never' (got '${mode}')" }
+    }
+    let .Some(branch) = event.default_branch else { return false }
+    event.name != "pull_request" && event.git_ref == "refs/heads/${branch}"
+}
+
+priv fn parse_default_branch(payload: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(payload).field("repository")?.field("default_branch")?.as_str()?
+}
+
+/// Reads the repository's default branch from the event payload, or `None` if it is unavailable.
+pub fn read_default_branch(event_path: str) -> Option<str> needs { std.sys.Fs } {
+    let payload: Option<str> = try std.sys.Fs.read_text(event_path)
+    let .Some(text) = payload else { return .None }
+    try parse_default_branch(text)
+}
+
+priv fn read_event() -> WorkflowEvent needs { std.sys.Env, std.sys.Fs } {
+    WorkflowEvent {
+        name: env_or("GITHUB_EVENT_NAME", ""),
+        git_ref: env_or("GITHUB_REF", ""),
+        default_branch: read_default_branch(env_or("GITHUB_EVENT_PATH", "")),
+    }
+}
+
+/// Maps `RUNNER_OS` and `RUNNER_ARCH` to each tool's release target names.
+pub fn resolve_tool_platform(os: str, arch: str) -> ToolPlatform fails { SetupError } {
+    match "${os}-${arch}" {
+        "Linux-X64" => ToolPlatform { buck2: "x86_64-unknown-linux-gnu", bazel_remote: "linux-amd64" },
+        "Linux-ARM64" => ToolPlatform { buck2: "aarch64-unknown-linux-gnu", bazel_remote: "linux-arm64" },
+        "macOS-ARM64" => ToolPlatform { buck2: "aarch64-apple-darwin", bazel_remote: "darwin-arm64" },
+        _ => fail SetupError { message: "Unsupported platform: ${os} ${arch}" },
+    }
+}
+
+/// Runs `program` to completion and returns its stdout, failing with its stderr on a nonzero exit.
+priv fn run_command(program: str, args: [str]) -> str needs { std.sys.Process } fails { SetupError, std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    if out.status is .Code { code: 0u8 } {
+        return out.stdout
+    }
+    fail SetupError { message: "${program} failed (${std.text.show(out.status)}): ${out.stderr.trim()}" }
+}
+
+/// Downloads `url` with `curl` and installs it at `dest`, decompressing `.zst` archives.
+priv fn download_tool(url: str, dest: str) needs { std.sys.Fs, std.sys.Process } fails { SetupError, std.sys.IoError } {
+    let archive: str = "${dest}.download"
+    defer std.sys.Fs.remove(archive) ?? ()
+    run_command("curl", ["-fsSL", "--retry", "3", "-o", archive.clone(), url.clone()])?
+    let raw: Vec<u8> = std.sys.Fs.read(archive)?
+    if !url.ends_with(".zst") {
+        install_executable(dest, raw.view_of())?
+        return ()
+    }
+    let bytes: Vec<u8> = try {
+        std.compress.zstd.decompress(raw.view_of(), MAX_DECOMPRESSED_TOOL_BYTES)?
+    } catch {
+        e => fail SetupError { message: "Cannot decompress ${url}: ${std.text.show(e)}" },
+    }
+    install_executable(dest, bytes.view_of())?
+}
+
+/// Caches the executable at `path` under `key`, only warning when the cache refuses it.
+priv fn save_tool(gha: GhaCacheConfig, key: str, path: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if (try save_file(gha, key, path)) is .Err(e) {
+        std.sys.Stdio.eprintln("::warning::Cannot save '${key}': ${std.text.show(e)}")
+    }
+}
+
+/// Installs `tool` into `bin_dir` from the GitHub Actions cache, or downloads and caches it.
+/// Cache failures only warn, so a cache outage never fails the job.
+pub fn ensure_tool(
+    gha: GhaCacheConfig,
+    tool: ToolSpec,
+    bin_dir: str,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { SetupError, std.sys.IoError } {
+    let dest: str = "${bin_dir}/${tool.name}"
+    let restored: bool = try {
+        restore_file(gha, tool.key, dest)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("::warning::Cannot restore '${tool.key}': ${std.text.show(e)}")
+            false
+        },
+    }
+    if restored {
+        std.sys.Stdio.eprintln("Restored ${tool.name} from cache '${tool.key}'")
+        return ()
+    }
+    download_tool(tool.url, dest)?
+    std.sys.Stdio.eprintln("Downloaded ${tool.name} from ${tool.url}")
+    save_tool(gha, tool.key, dest)
+}
+
+/// Appends `text` to `path`, creating the file when missing.
+priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Appends a line to the runner command file named by `env_name` (such as `GITHUB_PATH`), if set.
+priv fn append_runner_file(env_name: str, line: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = env_or(env_name, "")
+    if !path.is_empty() {
+        append_text(path, "${line}\n")?
+    }
+}
+
+/// Starts `program` in its own session, logging to `log_path`, and returns its process ID.
+/// The child sees only `PATH`, `HOME` and `extra_env`, so cache credentials never leak by default.
+priv fn spawn_daemon(
+    program: str,
+    move args: Vec<str>,
+    extra_env: [str],
+    log_path: str,
+) -> u32 needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let env: Vec<str> = []
+    for name in ["PATH", "HOME"] {
+        env.push("${name}=${env_or(name, "")}")
+    }
+    for entry in extra_env {
+        env.push(entry.clone())
+    }
+    let cmd: std.sys.Command = std.sys.command(program)
+    cmd.args = move args
+    cmd.env = .Some(env)
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log_path.clone() },
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, options)?
+    let detached: Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
+    match move detached {
+        .Ok(pid) => pid,
+        .Err(e) => {
+            let std.sys.IoDetachError { child: stuck, error } = move e
+            std.sys.IoChild.abort(move stuck)
+            fail error
+        },
+    }
+}
+
+priv fn is_healthy(url: str) -> bool needs { http.Client } {
+    match (try http.Client.execute(http.ClientRequest.get(url))) {
+        .Ok(resp) => resp.status == 200u16,
+        .Err(_) => false,
+    }
+}
+
+/// Polls `url` until it answers 200, failing with the daemon's log after `timeout_ms`.
+pub fn wait_until_healthy(
+    url: str,
+    log_path: str,
+    timeout_ms: u64,
+) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { SetupError } {
+    let waited_ms: u64 = 0
+    while !is_healthy(url) {
+        if waited_ms >= timeout_ms {
+            let log: str = (try std.sys.Fs.read_text(log_path)).ok() ?? ""
+            fail SetupError { message: "No healthy response from ${url}\n${log}" }
+        }
+        std.time.sleep(std.time.millis(100))
+        waited_ms += 100
+    }
+}
+
+/// Starts the packcache proxy unless one is already running, recording its PID for the post hook.
+priv fn start_packcache(
+    inputs: ActionInputs,
+    gha: GhaCacheConfig,
+    writable: bool,
+) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SetupError, std.sys.IoError } {
+    let health_url: str = "${PACKCACHE_URL}/_health"
+    if is_healthy(health_url) {
+        return ()
+    }
+    let platform: str = "${inputs.runner_os}-${inputs.runner_arch}"
+    let args: Vec<str> = [
+        "serve",
+        "--port",
+        "${PACKCACHE_PORT}",
+        "--work-dir",
+        PACKCACHE_WORK_DIR,
+        "--key-prefix",
+        "${inputs.cache_key_prefix}-${platform}",
+        "--version-salt",
+        platform,
+    ]
+    if writable {
+        args.push("--writable")
+    }
+    let credentials: Vec<str> = [
+        "ACTIONS_RESULTS_URL=${gha.results_url}",
+        "ACTIONS_RUNTIME_TOKEN=${gha.runtime_token}",
+    ]
+    let pid: u32 = spawn_daemon(std.sys.Process.self_path()?, move args, credentials.view_of(), PACKCACHE_LOG)?
+    errdefer std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM) ?? ()
+    append_runner_file("GITHUB_STATE", "packcache_pid=${pid}")?
+    wait_until_healthy(health_url, PACKCACHE_LOG, DAEMON_READY_MS)?
+}
+
+/// Starts `bazel-remote` in front of packcache unless one is already running.
+priv fn start_bazel_remote(
+    inputs: ActionInputs,
+) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { SetupError, std.sys.IoError } {
+    let status_url: str = "http://${BAZEL_REMOTE_HTTP}/status"
+    if is_healthy(status_url) {
+        return ()
+    }
+    std.sys.Fs.make_dir_all(BAZEL_REMOTE_DIR)?
+    let args: Vec<str> = [
+        "--dir=${BAZEL_REMOTE_DIR}",
+        "--max_size=${inputs.max_cache_gb}",
+        "--grpc_address=${BAZEL_REMOTE_GRPC}",
+        "--http_address=${BAZEL_REMOTE_HTTP}",
+        "--http_proxy.url=${PACKCACHE_URL}",
+        "--num_uploaders=16",
+    ]
+    let pid: u32 = spawn_daemon("${inputs.bin_dir}/bazel-remote", move args, [], BAZEL_REMOTE_LOG)?
+    errdefer std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM) ?? ()
+    append_runner_file("GITHUB_STATE", "bazel_remote_pid=${pid}")?
+    wait_until_healthy(status_url, BAZEL_REMOTE_LOG, DAEMON_READY_MS)?
+}
+
+/// Returns whether a `.buckconfig` text declares a `prelude` cell.
+pub fn declares_prelude(buckconfig: str) -> bool {
+    for line in buckconfig.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.starts_with("prelude") && trimmed[7..trimmed.len()].trim().starts_with("=") {
+            return true
+        }
+    }
+    false
+}
+
+/// Renders the `.buckconfig.local` overlay for an `execution-platforms` mode.
+pub fn render_buckconfig_local(execution_platforms: str) -> str {
+    let platforms: str = match execution_platforms {
+        "auto" => "[cells]\nbuck2_ci_cache = ${HELPER_CELL_DIR}\n[build]\nexecution_platforms = buck2_ci_cache//:default\n",
+        "keep" => "",
+        target => "[build]\nexecution_platforms = ${target}\n",
+    }
+    let client: str = "[buck2_re_client]\naddress = grpc://${BAZEL_REMOTE_GRPC}\ntls = false\n"
+    "${platforms}[buck2]\ndefault_allow_cache_upload = true\n${client}"
+}
+
+/// Copies the execution-platform cell matching the project's `.buckconfig` into its root, because
+/// Buck2 requires every cell to live under the project directory.
+priv fn stage_helper_cell(
+    action_dir: str,
+    project_dir: str,
+    buckconfig: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let variant: str = if declares_prelude(buckconfig) { "prelude" } else { "minimal" }
+    let src: str = "${action_dir}/platform/${variant}"
+    let dest: str = "${project_dir}/${HELPER_CELL_DIR}"
+    if std.sys.Fs.exists(dest)? {
+        std.sys.Fs.remove_tree(dest)?
+    }
+    std.sys.Fs.make_dir_all(dest)?
+    for entry in std.sys.Fs.list(src)? {
+        std.sys.Fs.copy_file("${src}/${entry.name}", "${dest}/${entry.name}")?
+    }
+}
+
+/// Reads `path` as text, treating a missing file as empty.
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } fails { SetupError, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return ""
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => fail SetupError { message: "${path} is not valid UTF-8" },
+        e => fail e,
+    }
+}
+
+/// Hides generated paths in Git's local exclude file so `git status` stays clean.
+/// Projects outside a Git repository are left alone.
+priv fn exclude_from_git(
+    project_dir: str,
+    entries: [str],
+) needs { std.sys.Fs, std.sys.Process } fails { SetupError, std.sys.IoError } {
+    let args: Vec<str> = ["-C", project_dir.clone(), "rev-parse", "--git-path", "info/exclude"]
+    let git_path: Option<str> = try run_command("git", args.view_of())
+    let .Some(relative) = git_path else { return () }
+    let exclude_file: str = std.path.join(project_dir, relative.trim())
+    std.sys.Fs.make_dir_all(std.path.parent(exclude_file) ?? project_dir)?
+    let text: str = read_text_or_empty(exclude_file)?
+    let existing: Vec<str> = text.lines()
+    let separator: str = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+    for entry in entries {
+        if !existing.contains(entry) {
+            append_text(exclude_file, "${separator}${entry}\n")?
+            separator = ""
+        }
+    }
+}
+
+/// Points the Buck2 project at the loopback REAPI cache through runner-local files only.
+pub fn configure_project(
+    action_dir: str,
+    project_dir: str,
+    execution_platforms: str,
+) needs { std.sys.Fs, std.sys.Process } fails { SetupError, std.sys.IoError } {
+    let buckconfig: str = "${project_dir}/.buckconfig"
+    if !std.sys.Fs.exists(buckconfig)? {
+        fail SetupError {
+            message: "No .buckconfig found in '${project_dir}'; run actions/checkout before setup-ci/buck2 or set working-directory.",
+        }
+    }
+    let excludes: Vec<str> = [".buckconfig.local"]
+    if execution_platforms == "auto" {
+        stage_helper_cell(action_dir, project_dir, read_text_or_empty(buckconfig)?)?
+        excludes.push("${HELPER_CELL_DIR}/")
+    }
+    let overlay_path: str = "${buckconfig}.local"
+    let overlay: str = read_text_or_empty(overlay_path)?
+    if !overlay.contains("[buck2_re_client]") {
+        let separator: str = if overlay.is_empty() { "" } else { "\n" }
+        append_text(overlay_path, "${separator}${render_buckconfig_local(execution_platforms)}")?
+    }
+    exclude_from_git(project_dir, excludes.view_of())?
+}
+
+/// Installs Buck2 and, when caching is enabled, starts both daemons and configures the project.
+priv fn set_up(
+    inputs: ActionInputs,
+    action_dir: str,
+) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { SetupError, std.sys.IoError } {
+    let platform: ToolPlatform = resolve_tool_platform(inputs.runner_os, inputs.runner_arch)?
+    let runner: str = "${inputs.runner_os}-${inputs.runner_arch}"
+    let gha: GhaCacheConfig = gha_config_from_env("", TOOL_CACHE_SALT)
+    std.sys.Fs.make_dir_all(inputs.bin_dir)?
+    ensure_tool(gha, ToolSpec {
+        name: "buck2",
+        key: "buck2-${runner}-${inputs.buck2_version}",
+        url: "https://github.com/facebook/buck2/releases/download/${inputs.buck2_version}/buck2-${platform.buck2}.zst",
+    }, inputs.bin_dir)?
+    append_runner_file("GITHUB_PATH", inputs.bin_dir)?
+    std.sys.Stdio.eprintln(run_command("${inputs.bin_dir}/buck2", ["--version"])?.trim())
+    if !inputs.enable_cache {
+        return ()
+    }
+    let writable: bool = should_save_cache(inputs.save_cache, read_event())?
+    let version: str = inputs.bazel_remote_version
+    ensure_tool(gha, ToolSpec {
+        name: "bazel-remote",
+        key: "bazel-remote-${runner}-${version}",
+        url: "https://github.com/buchgr/bazel-remote/releases/download/v${version}/bazel-remote-${version}-${platform.bazel_remote}",
+    }, inputs.bin_dir)?
+    configure_project(action_dir, inputs.working_directory, inputs.execution_platforms)?
+    start_packcache(inputs, gha, writable)?
+    start_bazel_remote(inputs)?
+    std.sys.Stdio.eprintln("Started packcache (writable=${writable}) behind bazel-remote on ${BAZEL_REMOTE_GRPC}")
+}
+
+/// Runs the action's `main` hook, reporting any failure as an `::error::` annotation, and returns
+/// the process exit status.
+pub fn run_main(action_dir: str) -> u8 needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let message: str = try {
+        set_up(read_inputs(), action_dir)?
+        return 0u8
+    } catch {
+        SetupError { message } => message,
+        std.sys.IoError { kind, path } => "${std.text.show(kind)}: ${path}",
+    }
+    std.sys.Stdio.eprintln("::error::${message}")
+    1u8
+}
+
+/// Uploads new blobs through `POST /_flush` and prints the proxy's telemetry and log.
+priv fn flush_packcache() needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    let req: http.ClientRequest = http.ClientRequest.post("${PACKCACHE_URL}/_flush")
+        .with_timeout(http.ClientTimeout { headers_ms: 900_000, total_ms: 900_000, idle_ms: 900_000 })
+    match (try http.Client.execute(req)) {
+        .Ok(resp) => {
+            let text: str = (try std.text.from_utf8_slice(resp.body.view_of())).ok() ?? ""
+            let label: str = if resp.status == 200u16 { "" } else { "::warning::HTTP ${resp.status} " }
+            std.sys.Stdio.eprintln("${label}packcache /_flush: ${text}")
+        },
+        .Err(e) => std.sys.Stdio.eprintln("::warning::packcache /_flush failed: ${std.text.show(e)}"),
+    }
+    std.sys.Stdio.eprintln((try std.sys.Fs.read_text(PACKCACHE_LOG)).ok() ?? "")
+}
+
+/// Sends SIGTERM to the daemon whose PID `main` saved under `state_name`, if it started one.
+priv fn stop_daemon(state_name: str) needs { std.sys.Env, std.sys.Process } {
+    let pid: u64 = std.num.parse_u64(env_or("STATE_${state_name}", "")) ?? return ()
+    std.sys.Process.kill(pid, std.os.SIGTERM) ?? ()
+}
+
+/// Runs the action's `post` hook: saves the cache, then stops the daemons `main` started.
+/// Failures only warn, because the job's own steps have already succeeded.
+pub fn run_post() -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !env_or("STATE_packcache_pid", "").is_empty() {
+        flush_packcache()
+    }
+    stop_daemon("bazel_remote_pid")
+    stop_daemon("packcache_pid")
+    0u8
+}

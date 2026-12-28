@@ -1,0 +1,90 @@
+/// Unit tests for bsqlite index persistence, eviction, and zstd framing.
+namespace packcache
+
+test "index save_index and load_index round-trip all tables and binary BLOBs" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-idx-")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let db_path: str = std.path.join(dir.path(), "index.sqlite")
+
+        let snap: IndexSnapshot = IndexSnapshot.empty()
+        snap.run_id = 42
+        snap.next_chunk_id = 10
+        let ac_bytes: Vec<u8> = [0u8, 10u8, 255u8, 0u8, 99u8]
+        snap.ac_blobs.insert("ac_hash_1", AcRecord { data: ac_bytes.clone(), last_run: 42 })
+        snap.packs.insert("pack_aaa", PackRecord { pack_id: "pack_aaa", size_bytes: 12345, tier: 1, created_run: 41 })
+        snap.packs.insert("pack_bbb", PackRecord { pack_id: "pack_bbb", size_bytes: 999, tier: 0, created_run: 42 })
+        snap.chunks.insert(7, ChunkRecord {
+            chunk_id: 7,
+            pack_id: "pack_aaa",
+            offset: 128,
+            length: 512,
+            uncompressed_len: 1024,
+            codec: CHUNK_CODEC_LZ4,
+            cohort: "root/crates/cli",
+            tier: 1,
+        })
+        snap.chunks.insert(8, ChunkRecord {
+            chunk_id: 8,
+            pack_id: "pack_bbb",
+            offset: 0,
+            length: 256,
+            uncompressed_len: 256,
+            codec: CHUNK_CODEC_RAW,
+            cohort: "_misc",
+            tier: 0,
+        })
+        snap.put_cas(CasRecord {
+            kind: "cas.v2",
+            digest: "blob_1",
+            chunk_id: 7,
+            in_offset: 0,
+            length: 512,
+            hit_count: 5,
+            last_run: 42,
+            read_seq: 11,
+        })
+        snap.put_cas(CasRecord {
+            kind: "cas",
+            digest: "blob_2",
+            chunk_id: 8,
+            in_offset: 0,
+            length: 256,
+            hit_count: 0,
+            last_run: 42,
+            read_seq: 0,
+        })
+
+        save_index(db_path, snap)?
+        let loaded: IndexSnapshot = load_index(db_path)?
+        assert loaded.run_id == 42
+        assert loaded.next_chunk_id == 10
+        assert loaded.ac_blobs.len() == 1
+        assert loaded.ac_blobs.get("ac_hash_1")?.data == ac_bytes
+        assert loaded.packs.len() == 2
+        assert loaded.chunks.len() == 2
+        assert loaded.cas_blobs.len() == 2
+        let cb1: CasRecord = loaded.cas_blobs.get(cas_key("cas.v2", "blob_1"))?
+        assert cb1.chunk_id == 7
+        assert cb1.hit_count == 5
+        assert cb1.read_seq == 11
+        assert loaded.chunk_members.get(7)?.len() == 1
+
+        // Evicting `pack_aaa` removes its chunk & blob while preserving `pack_bbb`.
+        let evicted: u64 = loaded.evict_pack("pack_aaa")
+        assert evicted == 1
+        assert !loaded.packs.contains("pack_aaa")
+        assert !loaded.chunks.contains(7)
+        assert !loaded.cas_blobs.contains(cas_key("cas.v2", "blob_1"))
+        assert loaded.packs.contains("pack_bbb")
+        assert loaded.cas_blobs.contains(cas_key("cas", "blob_2"))
+
+        // Verify zstd framing round-trip on the real SQLite database file bytes.
+        let raw_db: Vec<u8> = std.sys.Fs.read(db_path)?
+        let compressed: Vec<u8> = compress_index_bytes(raw_db.view_of())
+        let restored: Vec<u8> = decompress_index_bytes(compressed.view_of(), 16 * 1024 * 1024)?
+        assert restored == raw_db
+        let passthrough: Vec<u8> = decompress_index_bytes(raw_db.view_of(), 16 * 1024 * 1024)?
+        assert passthrough == raw_db
+    }
+}

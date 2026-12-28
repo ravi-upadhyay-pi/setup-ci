@@ -1,0 +1,187 @@
+/// Unit tests for REAPI v2 protobuf decoding, Buck2 cohort normalization, and cas.v2 frames.
+namespace packcache
+
+priv fn encode_digest(hash: str, size: i64) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    w.string(1, hash)
+    w.int64(2, size)
+    w.finish()
+}
+
+priv fn encode_output_file(path: str, hash: str, size: i64) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    w.string(1, path)
+    let d: Vec<u8> = encode_digest(hash, size)
+    w.message(2, d.view_of())
+    w.finish()
+}
+
+priv fn encode_output_dir(path: str, tree_hash: str, root_hash: str) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    w.string(1, path)
+    if tree_hash.len() > 0 {
+        let td: Vec<u8> = encode_digest(tree_hash, 128)
+        w.message(3, td.view_of())
+    }
+    if root_hash.len() > 0 {
+        let rd: Vec<u8> = encode_digest(root_hash, 64)
+        w.message(5, rd.view_of())
+    }
+    w.finish()
+}
+
+priv fn encode_output_symlink(path: str, target: str) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    w.string(1, path)
+    w.string(2, target)
+    w.finish()
+}
+
+priv fn encode_directory(file_hashes: [str]) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    for i in 0..file_hashes.len() {
+        let fw: proto.Writer = proto.Writer.new()
+        fw.string(1, "f${i}.o")
+        let d: Vec<u8> = encode_digest(file_hashes[i], 32)
+        fw.message(2, d.view_of())
+        let fb: Vec<u8> = fw.finish()
+        w.message(1, fb.view_of())
+    }
+    w.finish()
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_i64_le(mut out: Vec<u8>, v: i64) {
+    let u: u64 = v.to_u64()
+    for i in 0..8 {
+        out.push(((u >> (i * 8)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn make_cas_v2_blob(logical: [u8], compress_zstd: bool) -> Vec<u8> {
+    let payload: Vec<u8> = if compress_zstd {
+        std.compress.zstd.compress(logical)
+    } else {
+        let copy: Vec<u8> = []
+        for b in logical { copy.push(b) }
+        copy
+    }
+    let frame_size: u32 = 37u32
+    let hdr_total: i64 = 8 + frame_size.to_i64()
+    let out: Vec<u8> = []
+    push_u32_le(mut out, 0x184D2A50u32)
+    push_u32_le(mut out, frame_size)
+    push_i64_le(mut out, logical.len().to_i64())
+    out.push(if compress_zstd { 1u8 } else { 0u8 })
+    push_u32_le(mut out, 1_048_576u32)
+    push_i64_le(mut out, 2)
+    push_i64_le(mut out, hdr_total)
+    push_i64_le(mut out, hdr_total + payload.len().to_i64())
+    for b in payload {
+        out.push(b)
+    }
+    out
+}
+
+test "cohort_from_output_path normalizes buck-out and plain paths" {
+    assert cohort_from_output_path("buck-out/v2/gen/root/a1b2c3d4/crates/cli/__cli__/libcli.rlib") == "root/crates/cli"
+    assert cohort_from_output_path("buck-out/v2/art/third_party/deadbeef/serde/__serde__/lib.rmeta") == "third_party/serde"
+    assert cohort_from_output_path("buck-out/v2/gen/root/a1b2c3d4/__app__/app") == "root"
+    assert cohort_from_output_path("crates/core/src/lib.o") == "crates/core/src"
+    assert cohort_from_output_path("single_file.o") == "root"
+    assert cohort_from_output_path("") == "_misc"
+}
+
+test "parse_action_result extracts output files, directories, and stdio cohorts" {
+    let w: proto.Writer = proto.Writer.new()
+    let of1: Vec<u8> = encode_output_file("buck-out/v2/gen/root/1234/crates/cli/__cli__/cli.o", "hash_file_1", 100)
+    let of2: Vec<u8> = encode_output_file("buck-out/v2/gen/third_party/1234/dep/__dep__/dep.rlib", "hash_file_2", 200)
+    let od1: Vec<u8> = encode_output_dir("buck-out/v2/gen/root/1234/packages/web/__bundle__/dist", "hash_tree_1", "hash_root_1")
+    let out_d: Vec<u8> = encode_digest("hash_stdout", 10)
+    let err_d: Vec<u8> = encode_digest("hash_stderr", 20)
+    w.message(2, of1.view_of())
+    w.message(2, of2.view_of())
+    w.message(3, od1.view_of())
+    w.message(6, out_d.view_of())
+    w.message(8, err_d.view_of())
+    let wire: Vec<u8> = w.finish()
+
+    let res: ActionOutputs = parse_action_result(wire.view_of())
+    assert res.parse_ok
+    assert res.file_refs.len() == 6
+    assert res.file_refs[0] == BlobCohortRef { digest: "hash_file_1", cohort: "root/crates/cli" }
+    assert res.file_refs[1] == BlobCohortRef { digest: "hash_file_2", cohort: "third_party/dep" }
+    assert res.file_refs[2] == BlobCohortRef { digest: "hash_tree_1", cohort: "root/packages/web" }
+    assert res.file_refs[3] == BlobCohortRef { digest: "hash_root_1", cohort: "root/packages/web" }
+    assert res.file_refs[4] == BlobCohortRef { digest: "hash_stdout", cohort: "root/crates/cli" }
+    assert res.file_refs[5] == BlobCohortRef { digest: "hash_stderr", cohort: "root/crates/cli" }
+    assert res.tree_refs.len() == 1
+    assert res.tree_refs[0] == BlobCohortRef { digest: "hash_tree_1", cohort: "root/packages/web" }
+    assert res.dir_refs.len() == 0
+}
+
+test "parse_action_result ignores non-zero exit_code and output_symlinks" {
+    let w: proto.Writer = proto.Writer.new()
+    let of1: Vec<u8> = encode_output_file("buck-out/v2/gen/root/1234/crates/app/__app__/app.o", "hash_app", 50)
+    let od1: Vec<u8> = encode_output_dir("buck-out/v2/gen/root/1234/crates/app/__app__/out", "", "hash_root_only")
+    let sym: Vec<u8> = encode_output_symlink("buck-out/v2/gen/root/1234/crates/app/__app__/link", "app.o")
+    let err_d: Vec<u8> = encode_digest("hash_err", 12)
+    w.message(2, of1.view_of())
+    w.message(3, od1.view_of())
+    w.int64(4, 1)
+    w.message(8, err_d.view_of())
+    w.message(12, sym.view_of())
+    let wire: Vec<u8> = w.finish()
+
+    let res: ActionOutputs = parse_action_result(wire.view_of())
+    assert res.parse_ok
+    assert res.file_refs.len() == 3
+    assert res.file_refs[0] == BlobCohortRef { digest: "hash_app", cohort: "root/crates/app" }
+    assert res.file_refs[1] == BlobCohortRef { digest: "hash_root_only", cohort: "root/crates/app" }
+    assert res.file_refs[2] == BlobCohortRef { digest: "hash_err", cohort: "root/crates/app" }
+    assert res.tree_refs.len() == 0
+    assert res.dir_refs.len() == 1
+    assert res.dir_refs[0] == BlobCohortRef { digest: "hash_root_only", cohort: "root/crates/app" }
+}
+
+test "parse_tree_digests extracts root and child directory file hashes" {
+    let root_hashes: Vec<str> = ["h1", "h2"]
+    let child_hashes: Vec<str> = ["h3"]
+    let root_dir: Vec<u8> = encode_directory(root_hashes.view_of())
+    let child_dir: Vec<u8> = encode_directory(child_hashes.view_of())
+    let tw: proto.Writer = proto.Writer.new()
+    tw.message(1, root_dir.view_of())
+    tw.message(2, child_dir.view_of())
+    let wire: Vec<u8> = tw.finish()
+
+    let expected_tree: Vec<str> = ["h1", "h2", "h3"]
+    assert parse_tree_digests(wire.view_of()) == .Some(move expected_tree)
+    let expected_dir: DirectoryDigests = DirectoryDigests { files: ["h1", "h2"], dirs: [] }
+    assert parse_directory_digests(root_dir.view_of()) == .Some(move expected_dir)
+}
+
+test "decode_cas_v2_payload handles identity, zstd, and malformed blobs" {
+    let sample: Vec<u8> = std.bytes.of_str("hello-reapi-tree-payload-0123456789")
+    let raw_v2: Vec<u8> = make_cas_v2_blob(sample.view_of(), false)
+    let zst_v2: Vec<u8> = make_cas_v2_blob(sample.view_of(), true)
+
+    let dec_raw: Option<Vec<u8>> = decode_cas_v2_payload(raw_v2.view_of(), 4096)
+    assert dec_raw == .Some(sample.clone())
+
+    let dec_zst: Option<Vec<u8>> = decode_cas_v2_payload(zst_v2.view_of(), 4096)
+    assert dec_zst == .Some(sample)
+
+    let bad: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    assert decode_cas_v2_payload(bad.view_of(), 4096).is_none()
+    let empty_res: ActionOutputs = parse_action_result(bad.view_of())
+    assert !empty_res.parse_ok
+    assert empty_res.file_refs.len() == 0
+    assert parse_tree_digests(bad.view_of()).is_none()
+    assert parse_directory_digests(bad.view_of()).is_none()
+}

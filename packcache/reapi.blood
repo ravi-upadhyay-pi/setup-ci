@@ -1,0 +1,339 @@
+/// Wire-format REAPI v2 `ActionResult` and `Tree` protobuf decoding plus Buck2
+/// output-path cohort extraction and `bazel-remote` `cas.v2` frame decoding.
+namespace packcache
+
+/// Maximum REAPI protobuf size accepted during flush-time cohort inspection.
+priv const REAPI_MAX_PROTO_BYTES: u64 = 64 * 1024 * 1024
+
+/// Little-endian zstd skippable frame magic used by `bazel-remote` `cas.v2` headers.
+priv const CAS_V2_SKIPPABLE_MAGIC: u32 = 0x184D2A50u32
+
+/// Minimum header byte length for a valid `cas.v2` skippable frame header.
+priv const CAS_V2_MIN_HEADER_BYTES: u64 = 8 + 8 + 1 + 4 + 8 + 16
+
+/// Associates a CAS blob digest with its normalized Buck2 package cohort.
+@derive(std.Eq, std.Show)
+pub struct BlobCohortRef {
+    pub digest: str
+    pub cohort: str
+}
+
+/// Digests extracted from a single REAPI `ActionResult` protobuf.
+@derive(std.Eq, std.Show)
+pub struct ActionOutputs {
+    pub file_refs: Vec<BlobCohortRef>
+    pub tree_refs: Vec<BlobCohortRef>
+    pub dir_refs: Vec<BlobCohortRef>
+    pub parse_ok: bool
+}
+
+/// File and child-directory digests extracted from a single REAPI `Directory` protobuf.
+@derive(std.Eq, std.Show)
+pub struct DirectoryDigests {
+    pub files: Vec<str>
+    pub dirs: Vec<str>
+}
+
+/// Normalizes a Buck2 action output path into a cell/package cohort key.
+///
+/// Buck2 places build outputs under `buck-out/v2/<kind>/<cell>/<cfg_hash>/<pkg>/__target__/...`.
+/// Stripping the configuration hash, target marker, and filename groups sibling outputs
+/// from the same package together while keeping top-level cells distinct.
+pub fn cohort_from_output_path(path: str) -> str {
+    let raw_parts: Vec<str> = path.split("/")
+    let parts: Vec<str> = []
+    for p in raw_parts {
+        if p.len() > 0 && p != "." {
+            parts.push(p.clone())
+        }
+    }
+    if parts.len() == 0 {
+        return "_misc"
+    }
+    // Strip `buck-out/v2/<kind>/<cell>/<cfg_hash>/...` while preserving `<cell>`.
+    let is_buck_out: bool = parts.len() >= 5 && parts[0] == "buck-out" && parts[1] == "v2"
+    let out_segs: Vec<str> = []
+    let start_idx: u64 = 0
+    if is_buck_out {
+        out_segs.push(parts[3].clone())
+        start_idx = 5
+    }
+    // Exclude the trailing filename (when not already at a target marker) and stop at Buck2's `__target__` directory.
+    let limit: u64 = if parts.len() > start_idx { parts.len() - 1 } else { start_idx }
+    for i in start_idx..limit {
+        let seg: str = parts[i]
+        if seg.starts_with("__") && seg.ends_with("__") {
+            break
+        }
+        out_segs.push(seg.clone())
+    }
+    if out_segs.len() == 0 {
+        if is_buck_out {
+            return parts[3].clone()
+        }
+        return "root"
+    }
+    std.text.join(out_segs, "/")
+}
+
+priv fn proto_opts() -> proto.Options {
+    let opts: proto.Options = proto.Options {}
+    opts.max_message_bytes = REAPI_MAX_PROTO_BYTES
+    opts.discard_unknown = true
+    opts
+}
+
+/// Decodes a REAPI `Digest` message (field 1: `string hash`).
+priv fn decode_digest_hash(mut r: proto.Reader, data: [u8]) -> str fails { proto.Error } {
+    let hash: str = ""
+    let scratch: proto.UnknownFields = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => hash = r.string(data, f)?,
+            _ => r.keep_unknown(data, f, mut scratch)?,
+        }
+    }
+    hash
+}
+
+/// Decodes a REAPI `OutputFile` message (field 1: `path`, field 2: `digest`).
+priv fn decode_output_file(mut r: proto.Reader, data: [u8]) -> Option<BlobCohortRef> fails { proto.Error } {
+    let path: str = ""
+    let hash: str = ""
+    let scratch: proto.UnknownFields = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => path = r.string(data, f)?,
+            2 => {
+                let sub: proto.Reader = r.child(data, f)?
+                hash = decode_digest_hash(mut sub, data)?
+            },
+            _ => r.keep_unknown(data, f, mut scratch)?,
+        }
+    }
+    if hash.len() == 0 {
+        return .None
+    }
+    .Some(BlobCohortRef { digest: hash, cohort: cohort_from_output_path(path) })
+}
+
+/// Decodes a REAPI `OutputDirectory` message (field 1: `path`, field 3: `tree_digest`,
+/// field 5: `root_directory_digest`).
+priv fn decode_output_directory(
+    mut r: proto.Reader,
+    data: [u8],
+) -> (str, str, str) fails { proto.Error } {
+    let path: str = ""
+    let tree_hash: str = ""
+    let root_hash: str = ""
+    let scratch: proto.UnknownFields = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => path = r.string(data, f)?,
+            3 => {
+                let sub: proto.Reader = r.child(data, f)?
+                tree_hash = decode_digest_hash(mut sub, data)?
+            },
+            5 => {
+                let sub: proto.Reader = r.child(data, f)?
+                root_hash = decode_digest_hash(mut sub, data)?
+            },
+            _ => r.keep_unknown(data, f, mut scratch)?,
+        }
+    }
+    (cohort_from_output_path(path), tree_hash, root_hash)
+}
+
+/// Extracts output file, output directory, and stdio digests with normalized cohorts
+/// from a raw REAPI v2 `ActionResult` protobuf. Malformed inputs return empty outputs
+/// so unexpected blobs never abort cache flushing.
+pub fn parse_action_result(data: [u8]) -> ActionOutputs {
+    let file_refs: Vec<BlobCohortRef> = []
+    let tree_refs: Vec<BlobCohortRef> = []
+    let dir_refs: Vec<BlobCohortRef> = []
+    let extra_digests: Vec<str> = []
+    let parsed: Result<(), proto.Error> = try {
+        let r: proto.Reader = proto.Reader.new(data, proto_opts())?
+        let scratch: proto.UnknownFields = proto.UnknownFields.empty()
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                2 => {
+                    let sub: proto.Reader = r.child(data, f)?
+                    if decode_output_file(mut sub, data)? is .Some(item) {
+                        file_refs.push(move item)
+                    }
+                },
+                3 => {
+                    let sub: proto.Reader = r.child(data, f)?
+                    let (cohort, tree_hash, root_hash): (str, str, str) = decode_output_directory(mut sub, data)?
+                    if tree_hash.len() > 0 {
+                        file_refs.push(BlobCohortRef { digest: tree_hash.clone(), cohort: cohort.clone() })
+                        tree_refs.push(BlobCohortRef { digest: tree_hash.clone(), cohort: cohort.clone() })
+                    }
+                    if root_hash.len() > 0 {
+                        file_refs.push(BlobCohortRef { digest: root_hash.clone(), cohort: cohort.clone() })
+                        if tree_hash.len() == 0 {
+                            dir_refs.push(BlobCohortRef { digest: root_hash, cohort })
+                        }
+                    }
+                },
+                6 | 8 => {
+                    let sub: proto.Reader = r.child(data, f)?
+                    let h: str = decode_digest_hash(mut sub, data)?
+                    if h.len() > 0 {
+                        extra_digests.push(h)
+                    }
+                },
+                _ => r.keep_unknown(data, f, mut scratch)?,
+            }
+        }
+    }
+    if parsed is .Err(_) {
+        return ActionOutputs { file_refs: [], tree_refs: [], dir_refs: [], parse_ok: false }
+    }
+    let primary_cohort: str = if file_refs.len() > 0 {
+        file_refs[0].cohort.clone()
+    } else {
+        "_misc"
+    }
+    for digest in extra_digests {
+        file_refs.push(BlobCohortRef { digest: digest.clone(), cohort: primary_cohort.clone() })
+    }
+    ActionOutputs { file_refs, tree_refs, dir_refs, parse_ok: true }
+}
+
+/// Decodes a REAPI `FileNode` or `DirectoryNode` message (field 2: `Digest digest`).
+priv fn decode_node_digest(mut r: proto.Reader, data: [u8]) -> str fails { proto.Error } {
+    let hash: str = ""
+    let scratch: proto.UnknownFields = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            2 => {
+                let d_r: proto.Reader = r.child(data, f)?
+                hash = decode_digest_hash(mut d_r, data)?
+            },
+            _ => r.keep_unknown(data, f, mut scratch)?,
+        }
+    }
+    hash
+}
+
+/// Decodes a REAPI `Directory` message, appending `FileNode` and `DirectoryNode` hashes.
+priv fn decode_directory_nodes(
+    mut r: proto.Reader,
+    data: [u8],
+    mut files: Vec<str>,
+    mut dirs: Vec<str>,
+) fails { proto.Error } {
+    let scratch: proto.UnknownFields = proto.UnknownFields.empty()
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let fn_r: proto.Reader = r.child(data, f)?
+                let h: str = decode_node_digest(mut fn_r, data)?
+                if h.len() > 0 {
+                    files.push(h)
+                }
+            },
+            2 => {
+                let dn_r: proto.Reader = r.child(data, f)?
+                let h: str = decode_node_digest(mut dn_r, data)?
+                if h.len() > 0 {
+                    dirs.push(h)
+                }
+            },
+            _ => r.keep_unknown(data, f, mut scratch)?,
+        }
+    }
+}
+
+/// Extracts file and child-directory digests from a single REAPI `Directory` protobuf.
+/// Returns `.None` when protobuf decoding fails.
+pub fn parse_directory_digests(data: [u8]) -> Option<DirectoryDigests> {
+    let files: Vec<str> = []
+    let dirs: Vec<str> = []
+    let parsed: Result<(), proto.Error> = try {
+        let r: proto.Reader = proto.Reader.new(data, proto_opts())?
+        decode_directory_nodes(mut r, data, mut files, mut dirs)?
+    }
+    if parsed is .Err(_) {
+        return .None
+    }
+    .Some(DirectoryDigests { files, dirs })
+}
+
+/// Extracts all file and directory digests referenced inside a REAPI `Tree` protobuf
+/// (`root` + `children`). Returns `.None` when protobuf decoding fails.
+pub fn parse_tree_digests(data: [u8]) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let dirs: Vec<str> = []
+    let parsed: Result<(), proto.Error> = try {
+        let r: proto.Reader = proto.Reader.new(data, proto_opts())?
+        let scratch: proto.UnknownFields = proto.UnknownFields.empty()
+        while r.next(data)? is .Some(f) {
+            match f.number() {
+                1 | 2 => {
+                    let sub: proto.Reader = r.child(data, f)?
+                    decode_directory_nodes(mut sub, data, mut out, mut dirs)?
+                },
+                _ => r.keep_unknown(data, f, mut scratch)?,
+            }
+        }
+    }
+    if parsed is .Err(_) {
+        return .None
+    }
+    for d in dirs {
+        out.push(d.clone())
+    }
+    .Some(move out)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8u32)
+        | (data[off + 2].to_u32() << 16u32)
+        | (data[off + 3].to_u32() << 24u32)
+}
+
+/// Decodes a `bazel-remote` `cas.v2` blob (zstd skippable header + identity or zstd frames)
+/// back to its logical payload bytes so `Tree` blobs can be parsed for child file digests.
+pub fn decode_cas_v2_payload(raw: [u8], max_out: u64) -> Option<Vec<u8>> {
+    if raw.len() < CAS_V2_MIN_HEADER_BYTES {
+        return .None
+    }
+    if read_u32_le(raw, 0) != CAS_V2_SKIPPABLE_MAGIC {
+        return .None
+    }
+    let frame_size: u64 = read_u32_le(raw, 4).to_u64()
+    let payload_off: u64 = 8 + frame_size
+    if payload_off > raw.len() {
+        return .None
+    }
+    let compression: u8 = raw[16]
+    let payload: [u8] = raw[payload_off..raw.len()]
+    if compression == 0u8 {
+        if payload.len() > max_out {
+            return .None
+        }
+        let copy: Vec<u8> = Vec.with_capacity(payload.len())
+        for b in payload {
+            copy.push(b)
+        }
+        return .Some(move copy)
+    }
+    if compression != 1u8 {
+        return .None
+    }
+    let opts: std.compress.zstd.DecodeOptions = std.compress.zstd.DecodeOptions.standard()
+    let dec: std.compress.zstd.Decoder = std.compress.zstd.Decoder.with_options(opts)
+    let out: Vec<u8> = []
+    let decoded: Result<(), std.compress.zstd.Error> = try {
+        dec.push_bounded(payload, max_out, mut out)?
+        let _ = dec.finish(mut out)?
+    }
+    if decoded is .Err(_) {
+        return .None
+    }
+    .Some(move out)
+}

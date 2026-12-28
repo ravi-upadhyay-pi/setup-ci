@@ -1,0 +1,342 @@
+/// Shared in-process mock of GitHub Actions Cache v2 (Twirp + Azure Blob Storage) for tests.
+namespace packcache
+
+/// Recorded Azure Range request metadata for assertions.
+@derive(std.Eq, std.Show)
+priv struct MockRangeCall {
+    priv key: str
+    priv range_hdr: str
+}
+
+/// In-memory state backing the mock Twirp + Azure Blob Storage HTTP server.
+priv struct MockGhaState {
+    priv base_url: str = ""
+    priv blobs: Map<str, Vec<u8>> = Map.new()
+    priv finalized_order: Vec<str> = []
+    priv staged_blocks: Map<str, Map<str, Vec<u8>>> = Map.new()
+    priv twirp_calls: u64 = 0
+    priv range_calls: Vec<MockRangeCall> = []
+    priv forced_range_status: u16 = 0u16
+    /// Status returned by the next `twirp_failures_left` Twirp calls.
+    priv twirp_failure_status: u16 = 0u16
+    priv twirp_failures_left: u64 = 0
+    priv block_puts: u64 = 0
+}
+
+priv shareable service MockGha {
+    fn set_base_url(url: str)
+    fn set_forced_range_status(status: u16)
+    fn fail_next_twirp_calls(status: u16, count: u64)
+    fn handle_twirp(method: str, body: [u8]) -> http.Response
+    fn handle_blob_put(key: str, query: str, body: [u8]) -> http.Response
+    fn handle_blob_get(key: str, range_hdr: Option<str>) -> http.Response
+    fn delete_blob(key: str)
+    fn range_call_count() -> u64
+    fn twirp_call_count() -> u64
+    fn block_put_count() -> u64
+}
+
+priv fn parse_byte_range(hdr: str, total: u64) -> Option<(u64, u64)> {
+    if !hdr.starts_with("bytes=") {
+        return .None
+    }
+    let rest: str = hdr[6..hdr.len()].clone()
+    let parts: Vec<str> = rest.split("-")
+    if parts.len() != 2 {
+        return .None
+    }
+    let start: u64 = std.num.parse_u64(parts[0]) ?? return .None
+    let end_inc: u64 = std.num.parse_u64(parts[1]) ?? return .None
+    if start > end_inc || end_inc >= total {
+        return .None
+    }
+    .Some((start, end_inc + 1))
+}
+
+priv layer MockGhaMem: MockGha {
+    let state: std.sync.Mutex<MockGhaState> = std.sync.Mutex.new<MockGhaState>(MockGhaState {})
+
+    fn set_base_url(url: str) {
+        state.with { mut s => s.base_url = url.clone() }
+    }
+
+    fn set_forced_range_status(status: u16) {
+        state.with { mut s => s.forced_range_status = status }
+    }
+
+    fn fail_next_twirp_calls(status: u16, count: u64) {
+        state.with { mut s =>
+            s.twirp_failure_status = status
+            s.twirp_failures_left = count
+        }
+    }
+
+    fn handle_twirp(method: str, body: [u8]) -> http.Response {
+        state.with { mut s =>
+            s.twirp_calls += 1
+            if s.twirp_failures_left > 0 {
+                s.twirp_failures_left -= 1
+                return http.Response.status(s.twirp_failure_status)
+            }
+            let cur: std.json.Cursor = std.json.Cursor.new(body)
+            let key: str = (try cur.str_or("key", "")).ok() ?? ""
+            if method == "CreateCacheEntry" {
+                if s.blobs.contains(key) {
+                    return http.Response.text(409u16, "{\"code\":\"already_exists\",\"msg\":\"already exists\"}")
+                }
+                let upload_url: str = "${s.base_url}/blob/${key}"
+                return http.Response.text(200u16, "{\"ok\":true,\"signed_upload_url\":${std.json.encode<str>(upload_url)}}")
+            }
+            if method == "FinalizeCacheEntryUpload" {
+                if !s.finalized_order.contains(key) {
+                    s.finalized_order.push(key.clone())
+                }
+                return http.Response.text(200u16, "{\"ok\":true,\"entry_id\":\"1\"}")
+            }
+            if method == "GetCacheEntryDownloadURL" {
+                // Exact key match first.
+                if s.blobs.contains(key) {
+                    let dl_url: str = "${s.base_url}/blob/${key}"
+                    return http.Response.text(
+                        200u16,
+                        "{\"ok\":true,\"signed_download_url\":${std.json.encode<str>(dl_url)},\"matched_key\":${std.json.encode<str>(key)}}",
+                    )
+                }
+                // Prefix match via `restore_keys`, selecting most recently finalized entry.
+                let prefixes: Vec<str> = []
+                if (try cur.get_field("restore_keys")) is .Ok(.Some(arr)) {
+                    let arr_cur: std.json.Cursor = arr
+                    loop {
+                        match (try arr_cur.next_elem()) {
+                            .Ok(.Some(elem)) => {
+                                if (try elem.as_str()) is .Ok(p) {
+                                    prefixes.push(p)
+                                }
+                            },
+                            _ => break,
+                        }
+                    }
+                }
+                for prefix in prefixes {
+                    let idx: u64 = s.finalized_order.len()
+                    while idx > 0 {
+                        idx -= 1
+                        let cand: str = s.finalized_order[idx]
+                        if cand.starts_with(prefix) && s.blobs.contains(cand) {
+                            let dl_url: str = "${s.base_url}/blob/${cand}"
+                            return http.Response.text(
+                                200u16,
+                                "{\"ok\":true,\"signed_download_url\":${std.json.encode<str>(dl_url)},\"matched_key\":${std.json.encode<str>(cand)}}",
+                            )
+                        }
+                    }
+                }
+                return http.Response.text(200u16, "{\"ok\":false}")
+            }
+            http.Response.status(404u16)
+        }
+    }
+
+    fn handle_blob_put(key: str, query: str, body: [u8]) -> http.Response {
+        state.with { mut s =>
+            if query.contains("comp=block&") {
+                s.block_puts += 1
+                let bid: str = ""
+                for part in query.split("&") {
+                    if part.starts_with("blockid=") {
+                        bid = part[8..part.len()].clone()
+                    }
+                }
+                let blk: Vec<u8> = []
+                for b in body { blk.push(b) }
+                let m: Map<str, Vec<u8>> = s.staged_blocks.remove(key) ?? Map.new()
+                m.insert(bid, move blk)
+                s.staged_blocks.insert(key.clone(), move m)
+                return http.Response.empty(201u16)
+            }
+            if query.contains("comp=blocklist") {
+                let xml: str = (try std.text.from_utf8_slice(body)).ok() ?? ""
+                let blocks: Map<str, Vec<u8>> = s.staged_blocks.remove(key) ?? Map.new()
+                let assembled: Vec<u8> = []
+                for part in xml.split("<Latest>") {
+                    if part.contains("</Latest>") {
+                        let pieces: Vec<str> = part.split("</Latest>")
+                        let bid: str = pieces[0]
+                        if blocks.get_view(bid) is .Some(chunk) {
+                            for b in chunk.view_of() { assembled.push(b) }
+                        }
+                    }
+                }
+                s.blobs.insert(key.clone(), move assembled)
+                return http.Response.empty(201u16)
+            }
+            let copy: Vec<u8> = Vec.with_capacity(body.len())
+            for b in body { copy.push(b) }
+            s.blobs.insert(key.clone(), move copy)
+            http.Response.empty(201u16)
+        }
+    }
+
+    fn handle_blob_get(key: str, range_hdr: Option<str>) -> http.Response {
+        state.with { mut s =>
+            if range_hdr.is_some() && s.forced_range_status != 0u16 {
+                return http.Response.status(s.forced_range_status)
+            }
+            let .Some(data) = s.blobs.get_view(key) else {
+                return http.Response.status(404u16)
+            }
+            match range_hdr {
+                .Some(rh) => {
+                    s.range_calls.push(MockRangeCall { key: key.clone(), range_hdr: rh.clone() })
+                    let .Some((start, end)) = parse_byte_range(rh, data.len()) else {
+                        return http.Response.status(416u16)
+                    }
+                    let slice: Vec<u8> = data.slice(start, end)
+                    http.Response.bytes(206u16, move slice)
+                },
+                .None => http.Response.bytes(200u16, data.to_owned()),
+            }
+        }
+    }
+
+    fn delete_blob(key: str) {
+        state.with { mut s =>
+            let _ = s.blobs.remove(key)
+        }
+    }
+
+    fn range_call_count() -> u64 {
+        state.with { s => s.range_calls.len() }
+    }
+
+    fn twirp_call_count() -> u64 {
+        state.with { s => s.twirp_calls }
+    }
+
+    fn block_put_count() -> u64 {
+        state.with { s => s.block_puts }
+    }
+}
+
+priv layer MockGhaExchange: http.Exchange needs { MockGha } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let big: http.BodyPlan = http.BodyPlan.Buffer { max_bytes: Option.Some(64 * 1024 * 1024) }
+        b.add_with_plan(http.Method.Post, "/twirp/github.actions.results.api.v1.CacheService/{method}", 1u32, big)?
+        b.add_with_plan(http.Method.Put, "/blob/{key}", 2u32, big)?
+        b.add_with_plan(http.Method.Get, "/blob/{key}", 3u32, http.BodyPlan.Discard)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match meta.route_id {
+            1u32 => {
+                let method: str = req.param(0) ?? ""
+                http.Outcome.Reply(MockGha.handle_twirp(method, req.body_bytes()))
+            },
+            2u32 => {
+                let key: str = req.param(0) ?? ""
+                let q: str = (try std.text.from_utf8_slice(req.query())).ok() ?? ""
+                http.Outcome.Reply(MockGha.handle_blob_put(key, q, req.body_bytes()))
+            },
+            3u32 => {
+                let key: str = req.param(0) ?? ""
+                http.Outcome.Reply(MockGha.handle_blob_get(key, req.header("Range")))
+            },
+            _ => http.Outcome.Reply(http.Response.status(404u16)),
+        }
+    }
+}
+
+priv fn fill_bytes(n: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(((i.to_u8() & 31u8) + seed))
+    }
+    out
+}
+
+priv fn test_reactor_cfg() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(true)
+}
+
+/// Serves the mock on an ephemeral loopback port, sending the port and a stop handle to `tx`.
+priv fn serve_mock_gha(tx: std.sync.Sink<(u16, http.ServerHandle)>) needs {
+    MockGha,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+} {
+    provide { http.SseHub.None, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None, MockGhaExchange } {
+        let bound = try http.BoundServer.bind(http.ServerConfig {
+            addr: http.LOOPBACK,
+            port: 0u16,
+            config: http.Config { max_body: 64 * 1024 * 1024 },
+            drain_ms: 500u64,
+        })
+        match move bound {
+            .Ok((mock_srv, mock_handle)) => {
+                let p: u16 = mock_srv.port()
+                let h_send: http.ServerHandle = mock_handle.share()
+                let sent = tx.send((p, move h_send))
+                match move sent {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        let (_, h_drop) = move item
+                        http.ServerHandle.release(move h_drop)
+                    },
+                }
+                let _: Option<()> = try mock_srv.run()
+                http.ServerHandle.release(move mock_handle)
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Closes the channel `serve_mock_gha` reports on, releasing a stop handle nobody received.
+priv fn close_mock_channel(move port_ch: std.sync.Channel<(u16, http.ServerHandle)>) {
+    std.sync.Channel.close_drain(move port_ch) { move item =>
+        let (_, h) = move item
+        http.ServerHandle.release(move h)
+    }
+}
+
+/// Runs `body` against a freshly started mock, passing a client configuration that points at it.
+@inline
+priv fn with_mock_gha(body: GhaCacheConfig -> () fails E) needs {
+    MockGha,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.tasks.Tasks,
+} fails E {
+    let port_ch: std.sync.Channel<(u16, http.ServerHandle)> = std.sync.Channel.new(1)
+    defer close_mock_channel(move port_ch)
+    let port_tx: std.sync.Sink<(u16, http.ServerHandle)> = port_ch.sink()
+    defer std.sync.Sink.release(move port_tx)
+    scope {
+        let t_mock = fork {
+            let tx = std.sync.Sink.share(port_tx)
+            defer std.sync.Sink.release(move tx)
+            serve_mock_gha(tx)
+        }
+        errdefer std.tasks.Task.cancel(move t_mock)
+        match move (try port_ch.recv()) {
+            .Ok((port, stop)) => {
+                defer http.ServerHandle.release(move stop)
+                defer stop.shutdown()
+                let base_url: str = "http://127.0.0.1:${port}"
+                MockGha.set_base_url(base_url)
+                body(GhaCacheConfig {
+                    results_url: base_url,
+                    runtime_token: "test-token",
+                    key_prefix: "",
+                    version: compute_cache_version("tools"),
+                })?
+            },
+            .Err(_) => assert false,
+        }
+        std.tasks.Task.join_ok(move t_mock)
+    }
+}

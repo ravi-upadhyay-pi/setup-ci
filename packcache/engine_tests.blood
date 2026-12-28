@@ -1,0 +1,663 @@
+/// End-to-end integration tests exercising `Engine` and the HTTP frontend
+/// against an in-process mock GitHub Actions Cache v2 Twirp + Azure Range server.
+namespace packcache
+
+priv fn make_test_action_result(entries: [(str, str)]) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    for item in entries {
+        let ow: proto.Writer = proto.Writer.new()
+        ow.string(1, item.0)
+        let dw: proto.Writer = proto.Writer.new()
+        dw.string(1, item.1)
+        dw.int64(2, 100)
+        let db: Vec<u8> = dw.finish()
+        ow.message(2, db.view_of())
+        let ob: Vec<u8> = ow.finish()
+        w.message(2, ob.view_of())
+    }
+    w.finish()
+}
+
+priv fn make_test_action_result_with_tree(dir_path: str, tree_digest: str) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    let odw: proto.Writer = proto.Writer.new()
+    odw.string(1, dir_path)
+    let dw: proto.Writer = proto.Writer.new()
+    dw.string(1, tree_digest)
+    dw.int64(2, 64)
+    let db: Vec<u8> = dw.finish()
+    odw.message(3, db.view_of())
+    let odb: Vec<u8> = odw.finish()
+    w.message(3, odb.view_of())
+    w.finish()
+}
+
+priv fn make_test_tree_proto(root_files: [str], child_files: [str]) -> Vec<u8> {
+    let rw: proto.Writer = proto.Writer.new()
+    for i in 0..root_files.len() {
+        let fw: proto.Writer = proto.Writer.new()
+        fw.string(1, "root_${i}.o")
+        let dw: proto.Writer = proto.Writer.new()
+        dw.string(1, root_files[i])
+        dw.int64(2, 32)
+        let db: Vec<u8> = dw.finish()
+        fw.message(2, db.view_of())
+        let fb: Vec<u8> = fw.finish()
+        rw.message(1, fb.view_of())
+    }
+    let rb: Vec<u8> = rw.finish()
+    let cw: proto.Writer = proto.Writer.new()
+    for i in 0..child_files.len() {
+        let fw: proto.Writer = proto.Writer.new()
+        fw.string(1, "child_${i}.o")
+        let dw: proto.Writer = proto.Writer.new()
+        dw.string(1, child_files[i])
+        dw.int64(2, 32)
+        let db: Vec<u8> = dw.finish()
+        fw.message(2, db.view_of())
+        let fb: Vec<u8> = fw.finish()
+        cw.message(1, fb.view_of())
+    }
+    let cb: Vec<u8> = cw.finish()
+    let tw: proto.Writer = proto.Writer.new()
+    tw.message(1, rb.view_of())
+    tw.message(2, cb.view_of())
+    tw.finish()
+}
+
+priv fn push_u32_le_test(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_i64_le_test(mut out: Vec<u8>, v: i64) {
+    let u: u64 = v.to_u64()
+    for i in 0..8 {
+        out.push(((u >> (i * 8)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn wrap_cas_v2_zstd(logical: [u8]) -> Vec<u8> {
+    let payload: Vec<u8> = std.compress.zstd.compress(logical)
+    let frame_size: u32 = 37u32
+    let hdr_total: i64 = 8 + frame_size.to_i64()
+    let out: Vec<u8> = []
+    push_u32_le_test(mut out, 0x184D2A50u32)
+    push_u32_le_test(mut out, frame_size)
+    push_i64_le_test(mut out, logical.len().to_i64())
+    out.push(1u8)
+    push_u32_le_test(mut out, 1_048_576u32)
+    push_i64_le_test(mut out, 2)
+    push_i64_le_test(mut out, hdr_total)
+    push_i64_le_test(mut out, hdr_total + payload.len().to_i64())
+    for b in payload {
+        out.push(b)
+    }
+    out
+}
+
+test "end-to-end cold flush, warm range + sibling read-ahead, delta upload, 404 self-heal, and compaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(test_reactor_cfg()), MockGhaMem } {
+        let root_tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-e2e-")?
+        defer std.r#test.TempDir.close(move root_tmp) ?? ()
+
+        let port_ch: std.sync.Channel<(u16, http.ServerHandle)> = std.sync.Channel.new(1)
+        defer close_mock_channel(move port_ch)
+        let port_tx: std.sync.Sink<(u16, http.ServerHandle)> = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        let plan_cfg: PlanConfig = PlanConfig {
+            large_blob_bytes: 4096,
+            target_chunk_bytes: 4096,
+            min_seal_bytes: 2048,
+            max_pack_bytes: 16_384,
+            small_pack_threshold_bytes: 100_000,
+            compact_max_small_packs: 2,
+        }
+
+        scope {
+            let t_mock = fork {
+                let tx = std.sync.Sink.share(port_tx)
+                defer std.sync.Sink.release(move tx)
+                serve_mock_gha(tx)
+            }
+            errdefer std.tasks.Task.cancel(move t_mock)
+            let (mock_port, h_stop): (u16, http.ServerHandle) = port_ch.recv()?
+            defer http.ServerHandle.release(move h_stop)
+            defer h_stop.shutdown()
+
+            let base_url: str = "http://127.0.0.1:${mock_port}"
+            MockGha.set_base_url(base_url)
+            let gha_cfg: GhaCacheConfig = GhaCacheConfig {
+                results_url: base_url.clone(),
+                runtime_token: "test-token",
+                key_prefix: "test-pc",
+                version: compute_cache_version("linux-x64"),
+            }
+
+            // --- Phase 1: Cold build -> Flush ---
+            let e1: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "run1"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e1)
+            e1.restore_index()
+
+            let ac1_entries: Vec<(str, str)> = [
+                ("buck-out/v2/gen/root/abc/crates/cli/__cli__/s1.o", "dig_s1"),
+                ("buck-out/v2/gen/root/abc/crates/cli/__cli__/s2.o", "dig_s2"),
+                ("buck-out/v2/gen/root/abc/crates/cli/__cli__/s3.o", "dig_s3"),
+                ("buck-out/v2/gen/root/abc/crates/cli/__cli__/big.bin", "dig_big"),
+            ]
+            let ac1: Vec<u8> = make_test_action_result(ac1_entries.view_of())
+            e1.put_ac("ac_1", ac1.clone())
+            let b_s1: Vec<u8> = fill_bytes(600, 1u8)
+            let b_s2: Vec<u8> = fill_bytes(700, 2u8)
+            let b_s3: Vec<u8> = fill_bytes(800, 3u8)
+            let b_big: Vec<u8> = fill_bytes(5000, 4u8)
+            e1.put_cas("cas.v2", "dig_s1", b_s1.view_of())?
+            e1.put_cas("cas.v2", "dig_s2", b_s2.view_of())?
+            e1.put_cas("cas.v2", "dig_s3", b_s3.view_of())?
+            e1.put_cas("cas.v2", "dig_big", b_big.view_of())?
+
+            let s1: TelemetrySummary = e1.flush()
+            assert !s1.startup_index_hit
+            assert s1.packs_uploaded == 1
+            assert s1.chunks_uploaded == 2
+            assert s1.index_raw_bytes > 0
+
+            // --- Phase 2: Warm build -> Range fetch + sibling read-ahead hits ---
+            let e2: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "run2"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e2)
+            e2.restore_index()
+
+            let twirp_after_restore: u64 = MockGha.twirp_call_count()
+            // Inline AC + HEAD require zero network calls.
+            assert e2.get_ac("ac_1") == .Some(ac1.clone())
+            assert e2.head_ac("ac_1") == .Some(ac1.len())
+            assert e2.head_cas("cas.v2", "dig_s1") == .Some(600)
+            assert e2.head_cas("cas.v2", "dig_big") == .Some(5000)
+            assert MockGha.twirp_call_count() == twirp_after_restore
+            assert MockGha.range_call_count() == 0
+
+            // First sibling GET fetches 1 chunk via Range + 1 pack URL Twirp call.
+            assert e2.get_cas("cas.v2", "dig_s1") == .Some(b_s1.clone())
+            assert MockGha.range_call_count() == 1
+            assert MockGha.twirp_call_count() == twirp_after_restore + 1
+
+            // Remaining 2 sibling GETs hit local read-ahead with ZERO extra Range or Twirp calls.
+            assert e2.get_cas("cas.v2", "dig_s2") == .Some(b_s2.clone())
+            assert e2.get_cas("cas.v2", "dig_s3") == .Some(b_s3.clone())
+            assert MockGha.range_call_count() == 1
+            assert MockGha.twirp_call_count() == twirp_after_restore + 1
+
+            // Large blob GET fetches its own 1-blob chunk reusing the cached pack URL (0 new Twirp calls!).
+            assert e2.get_cas("cas.v2", "dig_big") == .Some(b_big.clone())
+            assert MockGha.range_call_count() == 2
+            assert MockGha.twirp_call_count() == twirp_after_restore + 1
+
+            // --- Phase 3: Incremental 1-file edit -> Delta pack upload ---
+            let ac2_entries: Vec<(str, str)> = [("buck-out/v2/gen/root/abc/crates/edit/__e__/e.o", "dig_edit")]
+            let ac2: Vec<u8> = make_test_action_result(ac2_entries.view_of())
+            let b_edit: Vec<u8> = fill_bytes(500, 9u8)
+            e2.put_ac("ac_2", ac2)
+            e2.put_cas("cas.v2", "dig_edit", b_edit.view_of())?
+            let s2: TelemetrySummary = e2.flush()
+            assert s2.startup_index_hit
+            assert s2.cas_readahead_hits == 2
+            assert s2.cas_range_fetches == 2
+            assert s2.packs_uploaded == 1
+
+            // --- Phase 4: Third small pack triggers hot/cold compaction (compact_max_small_packs = 2) ---
+            let e3: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "run3"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e3)
+            e3.restore_index()
+            let b_unhit: Vec<u8> = fill_bytes(450, 11u8)
+            let ac3_entries: Vec<(str, str)> = [("buck-out/v2/gen/root/abc/crates/new/__n__/n.o", "dig_new")]
+            e3.put_ac("ac_3", make_test_action_result(ac3_entries.view_of()))
+            e3.put_cas("cas.v2", "dig_new", b_unhit.view_of())?
+            // Also stage an unreferenced dead blob to verify compaction prunes it.
+            let b_dead: Vec<u8> = fill_bytes(300, 12u8)
+            e3.put_cas("cas.v2", "dig_dead", b_dead.view_of())?
+            let s3: TelemetrySummary = e3.flush()
+            assert s3.compacted_packs_in == 3
+            assert s3.compacted_packs_out >= 1
+            // Compaction reads must not pollute client-facing read telemetry or cold blob metadata.
+            assert s3.cas_range_fetches == 0
+            assert s3.cas_readahead_hits == 0
+            let compacted_snap: IndexSnapshot = load_index(std.path.join(std.path.join(root_tmp.path(), "run3"), "index.sqlite"))?
+            let cold_meta: CasRecord = compacted_snap.cas_blobs.get(cas_key("cas.v2", "dig_new"))?
+            assert cold_meta.hit_count == 0
+            assert cold_meta.read_seq == 0
+            let hot_meta: CasRecord = compacted_snap.cas_blobs.get(cas_key("cas.v2", "dig_s1"))?
+            assert hot_meta.hit_count == 1
+
+            // Verify Engine 4 reads compacted hot + cold blobs and dead blob was pruned!
+            let e4: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "run4"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e4)
+            e4.restore_index()
+            assert e4.get_cas("cas.v2", "dig_s1") == .Some(b_s1)
+            assert e4.get_cas("cas.v2", "dig_edit") == .Some(b_edit)
+            assert e4.get_cas("cas.v2", "dig_new") == .Some(b_unhit)
+            assert e4.head_cas("cas.v2", "dig_dead").is_none()
+
+            // --- Phase 5: Self-healing on evicted 404 pack ---
+            let loaded_snap: IndexSnapshot = load_index(std.path.join(std.path.join(root_tmp.path(), "run4"), "index.sqlite"))?
+            let target_pack: str = loaded_snap.packs.keys_view()[0].clone()
+            MockGha.delete_blob("test-pc-pack-${target_pack}")
+
+            let e5: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "run5"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e5)
+            e5.restore_index()
+            // Pick any blob residing in `target_pack` and verify 404 triggers self-healing eviction.
+            let victim_digest: str = ""
+            for ck in loaded_snap.cas_blobs.keys_view() {
+                if loaded_snap.cas_blobs.get_view(ck) is .Some(cb) {
+                    if loaded_snap.chunks.get_view(cb.chunk_id) is .Some(ch) {
+                        if ch.pack_id == target_pack {
+                            victim_digest = cb.digest.clone()
+                            break
+                        }
+                    }
+                }
+            }
+            assert victim_digest.len() > 0
+            assert e5.get_cas("cas.v2", victim_digest).is_none()
+            assert e5.head_cas("cas.v2", victim_digest).is_none()
+            let s5: TelemetrySummary = e5.flush()
+            assert s5.evicted_packs == 1
+
+            h_stop.shutdown()
+            std.tasks.Task.join_ok(move t_mock)
+        }
+    }
+}
+
+test "HTTP server frontend handles health, PUT/HEAD/GET ac & cas.v2, flush, and shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(test_reactor_cfg()), MockGhaMem } {
+        let root_tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-http-")?
+        defer std.r#test.TempDir.close(move root_tmp) ?? ()
+
+        let mock_ch: std.sync.Channel<(u16, http.ServerHandle)> = std.sync.Channel.new(1)
+        defer close_mock_channel(move mock_ch)
+        let mock_tx: std.sync.Sink<(u16, http.ServerHandle)> = mock_ch.sink()
+        defer std.sync.Sink.release(move mock_tx)
+
+        scope {
+            let t_mock = fork {
+                let tx = std.sync.Sink.share(mock_tx)
+                defer std.sync.Sink.release(move tx)
+                serve_mock_gha(tx)
+            }
+            errdefer std.tasks.Task.cancel(move t_mock)
+            let (mock_port, mock_stop): (u16, http.ServerHandle) = mock_ch.recv()?
+            defer http.ServerHandle.release(move mock_stop)
+            defer mock_stop.shutdown()
+
+            let mock_url: str = "http://127.0.0.1:${mock_port}"
+            MockGha.set_base_url(mock_url)
+
+            let eng: Engine = Engine.new(EngineConfig {
+                gha: GhaCacheConfig {
+                    results_url: mock_url,
+                    runtime_token: "tok",
+                    key_prefix: "http-pc",
+                    version: compute_cache_version("linux-x64"),
+                },
+                work_dir: std.path.join(root_tmp.path(), "proxy"),
+                writable: true,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move eng)
+
+            let pool: http.WorkerPool = http.WorkerPool.new(proxy_worker_config())?
+            defer http.WorkerPool.release(move pool)
+
+            let (proxy_srv, proxy_handle): (http.BoundServer, http.ServerHandle) =
+                http.BoundServer.bind(proxy_server_config(0u16))?
+            defer http.ServerHandle.release(move proxy_handle)
+            let proxy_url: str = "http://127.0.0.1:${proxy_srv.port()}"
+
+            provide {
+                http.SseHub.None,
+                http.Ticker.None,
+                http.PipeLane.None,
+                LiveProxyRuntime(eng),
+                ProxyWorkerHandler,
+                ProxyExchange,
+            } {
+                let cli_ok: bool = scope {
+                    let t_pool = fork { pool.run() }
+                    defer pool.close()
+                    let t_cli = fork {
+                        let ok: bool = try {
+                            let health: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${proxy_url}/_health"))?
+                            assert health.status == 200u16
+
+                            let ac_payload: Vec<u8> = std.bytes.of_str("ac-bytes")
+                            let r_put_ac: http.ClientResponse = http.Client.execute(
+                                http.ClientRequest.put("${proxy_url}/ac/aaaa").with_bytes_body(ac_payload.clone()),
+                            )?
+                            assert r_put_ac.status == 200u16
+
+                            let r_head_ac: http.ClientResponse = http.Client.execute(http.ClientRequest.head("${proxy_url}/ac/aaaa"))?
+                            assert r_head_ac.status == 200u16
+                            assert r_head_ac.header("Content-Length") == .Some("${ac_payload.len()}")
+
+                            let r_get_ac: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${proxy_url}/ac/aaaa"))?
+                            assert r_get_ac.status == 200u16
+                            assert r_get_ac.body == ac_payload
+
+                            let cas_payload: Vec<u8> = fill_bytes(512, 7u8)
+                            let r_put_cas: http.ClientResponse = http.Client.execute(
+                                http.ClientRequest.put("${proxy_url}/cas.v2/bbbb").with_bytes_body(cas_payload.clone()),
+                            )?
+                            assert r_put_cas.status == 200u16
+
+                            let r_head_cas: http.ClientResponse = http.Client.execute(http.ClientRequest.head("${proxy_url}/cas.v2/bbbb"))?
+                            assert r_head_cas.status == 200u16
+
+                            let r_get_cas: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${proxy_url}/cas.v2/bbbb"))?
+                            assert r_get_cas.status == 200u16
+                            assert r_get_cas.body == cas_payload
+
+                            let r_miss: http.ClientResponse = http.Client.execute(http.ClientRequest.get("${proxy_url}/cas.v2/missing"))?
+                            assert r_miss.status == 404u16
+
+                            let r_flush: http.ClientResponse = http.Client.execute(http.ClientRequest.post("${proxy_url}/_flush"))?
+                            assert r_flush.status == 200u16
+                            let summary: TelemetrySummary = r_flush.json<TelemetrySummary>()?
+                            assert summary.packs_uploaded == 1
+                            assert summary.index_raw_bytes > 0
+
+                            proxy_handle.shutdown()
+                            true
+                        } catch {
+                            _ => {
+                                proxy_handle.shutdown()
+                                false
+                            },
+                        }
+                        ok
+                    }
+                    provide { http.WorkerLane.FromPool(pool) } {
+                        let _: Option<()> = try proxy_srv.run()
+                    }
+                    pool.close()
+                    std.tasks.Task.join_ok(move t_pool)
+                    std.tasks.Task.join_ok(move t_cli)
+                }
+                assert cli_ok
+            }
+            mock_stop.shutdown()
+            std.tasks.Task.join_ok(move t_mock)
+        }
+    }
+}
+
+test "compaction preserves OutputDirectory Tree child files with zero hits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(test_reactor_cfg()), MockGhaMem } {
+        let root_tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-tree-")?
+        defer std.r#test.TempDir.close(move root_tmp) ?? ()
+
+        let port_ch: std.sync.Channel<(u16, http.ServerHandle)> = std.sync.Channel.new(1)
+        defer close_mock_channel(move port_ch)
+        let port_tx: std.sync.Sink<(u16, http.ServerHandle)> = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        let plan_cfg: PlanConfig = PlanConfig {
+            large_blob_bytes: 4096,
+            target_chunk_bytes: 4096,
+            min_seal_bytes: 2048,
+            max_pack_bytes: 16_384,
+            small_pack_threshold_bytes: 100_000,
+            compact_max_small_packs: 2,
+        }
+
+        scope {
+            let t_mock = fork {
+                let tx = std.sync.Sink.share(port_tx)
+                defer std.sync.Sink.release(move tx)
+                serve_mock_gha(tx)
+            }
+            errdefer std.tasks.Task.cancel(move t_mock)
+            let (mock_port, h_stop): (u16, http.ServerHandle) = port_ch.recv()?
+            defer http.ServerHandle.release(move h_stop)
+            defer h_stop.shutdown()
+
+            let base_url: str = "http://127.0.0.1:${mock_port}"
+            MockGha.set_base_url(base_url)
+            let gha_cfg: GhaCacheConfig = GhaCacheConfig {
+                results_url: base_url,
+                runtime_token: "test-token",
+                key_prefix: "tree-pc",
+                version: compute_cache_version("linux-x64"),
+            }
+
+            // Pack 1: OutputDirectory referencing a Tree whose child file has hit_count == 0.
+            let e1: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "r1"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e1)
+            e1.restore_index()
+            let root_files: Vec<str> = ["dig_tree_root_file"]
+            let child_files: Vec<str> = ["dig_tree_child_file"]
+            let tree_wire: Vec<u8> = make_test_tree_proto(root_files.view_of(), child_files.view_of())
+            let tree_v2: Vec<u8> = wrap_cas_v2_zstd(tree_wire.view_of())
+            let b_root: Vec<u8> = fill_bytes(420, 21u8)
+            let b_child: Vec<u8> = fill_bytes(512, 22u8)
+            e1.put_ac("ac_dir", make_test_action_result_with_tree("buck-out/v2/gen/root/abc/web/__dist__/out", "dig_tree"))
+            e1.put_cas("cas.v2", "dig_tree", tree_v2.view_of())?
+            e1.put_cas("cas.v2", "dig_tree_root_file", b_root.view_of())?
+            e1.put_cas("cas.v2", "dig_tree_child_file", b_child.view_of())?
+            let s1: TelemetrySummary = e1.flush()
+            assert s1.packs_uploaded == 1
+
+            // Pack 2: second small pack with a regular file.
+            let e2: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "r2"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e2)
+            e2.restore_index()
+            let ac2_entries: Vec<(str, str)> = [("buck-out/v2/gen/root/abc/lib/__lib__/a.o", "dig_a")]
+            e2.put_ac("ac_a", make_test_action_result(ac2_entries.view_of()))
+            let b_a: Vec<u8> = fill_bytes(350, 23u8)
+            e2.put_cas("cas.v2", "dig_a", b_a.view_of())?
+            let s2: TelemetrySummary = e2.flush()
+            assert s2.packs_uploaded == 1
+
+            // Pack 3: third small pack triggers compaction; also stage an unreferenced orphan blob.
+            let e3: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "r3"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e3)
+            e3.restore_index()
+            let ac3_entries: Vec<(str, str)> = [("buck-out/v2/gen/root/abc/lib/__lib__/b.o", "dig_b")]
+            e3.put_ac("ac_b", make_test_action_result(ac3_entries.view_of()))
+            let b_b: Vec<u8> = fill_bytes(360, 24u8)
+            let b_orphan: Vec<u8> = fill_bytes(250, 25u8)
+            e3.put_cas("cas.v2", "dig_b", b_b.view_of())?
+            e3.put_cas("cas.v2", "dig_orphan", b_orphan.view_of())?
+            let s3: TelemetrySummary = e3.flush()
+            assert s3.compacted_packs_in == 3
+            assert s3.compacted_packs_out >= 1
+
+            // Verify both Tree child files survived compaction with hit_count == 0 while orphan was pruned.
+            let snap3: IndexSnapshot = load_index(std.path.join(std.path.join(root_tmp.path(), "r3"), "index.sqlite"))?
+            let child_meta: CasRecord = snap3.cas_blobs.get(cas_key("cas.v2", "dig_tree_child_file"))?
+            assert child_meta.hit_count == 0
+            assert !snap3.cas_blobs.contains(cas_key("cas.v2", "dig_orphan"))
+
+            let e4: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg,
+                work_dir: std.path.join(root_tmp.path(), "r4"),
+                writable: false,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e4)
+            e4.restore_index()
+            assert e4.get_cas("cas.v2", "dig_tree_root_file") == .Some(b_root)
+            assert e4.get_cas("cas.v2", "dig_tree_child_file") == .Some(b_child)
+            assert e4.get_cas("cas.v2", "dig_a") == .Some(b_a)
+            assert e4.get_cas("cas.v2", "dig_b") == .Some(b_b)
+            assert e4.head_cas("cas.v2", "dig_orphan").is_none()
+
+            h_stop.shutdown()
+            std.tasks.Task.join_ok(move t_mock)
+        }
+    }
+}
+
+test "compaction aborts cleanly on transient read failure without evicting source packs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(test_reactor_cfg()), MockGhaMem } {
+        let root_tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-transient-")?
+        defer std.r#test.TempDir.close(move root_tmp) ?? ()
+
+        let port_ch: std.sync.Channel<(u16, http.ServerHandle)> = std.sync.Channel.new(1)
+        defer close_mock_channel(move port_ch)
+        let port_tx: std.sync.Sink<(u16, http.ServerHandle)> = port_ch.sink()
+        defer std.sync.Sink.release(move port_tx)
+
+        let plan_cfg: PlanConfig = PlanConfig {
+            large_blob_bytes: 4096,
+            target_chunk_bytes: 4096,
+            min_seal_bytes: 2048,
+            max_pack_bytes: 16_384,
+            small_pack_threshold_bytes: 100_000,
+            compact_max_small_packs: 2,
+        }
+
+        scope {
+            let t_mock = fork {
+                let tx = std.sync.Sink.share(port_tx)
+                defer std.sync.Sink.release(move tx)
+                serve_mock_gha(tx)
+            }
+            errdefer std.tasks.Task.cancel(move t_mock)
+            let (mock_port, h_stop): (u16, http.ServerHandle) = port_ch.recv()?
+            defer http.ServerHandle.release(move h_stop)
+            defer h_stop.shutdown()
+
+            let base_url: str = "http://127.0.0.1:${mock_port}"
+            MockGha.set_base_url(base_url)
+            let gha_cfg: GhaCacheConfig = GhaCacheConfig {
+                results_url: base_url,
+                runtime_token: "test-token",
+                key_prefix: "transient-pc",
+                version: compute_cache_version("linux-x64"),
+            }
+
+            let e1: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "t1"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e1)
+            e1.restore_index()
+            let ac1: Vec<(str, str)> = [("buck-out/v2/gen/root/abc/p1/__p1__/f1.o", "dig_t1")]
+            let b1: Vec<u8> = fill_bytes(400, 31u8)
+            e1.put_ac("ac_t1", make_test_action_result(ac1.view_of()))
+            e1.put_cas("cas.v2", "dig_t1", b1.view_of())?
+            let _ = e1.flush()
+
+            let e2: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "t2"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e2)
+            e2.restore_index()
+            let ac2: Vec<(str, str)> = [("buck-out/v2/gen/root/abc/p2/__p2__/f2.o", "dig_t2")]
+            let b2: Vec<u8> = fill_bytes(410, 32u8)
+            e2.put_ac("ac_t2", make_test_action_result(ac2.view_of()))
+            e2.put_cas("cas.v2", "dig_t2", b2.view_of())?
+            let _ = e2.flush()
+
+            // Run 3 uploads pack 3, then encounters transient HTTP 503 during compaction Range reads.
+            let e3: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg.clone(),
+                work_dir: std.path.join(root_tmp.path(), "t3"),
+                writable: true,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e3)
+            e3.restore_index()
+            let ac3: Vec<(str, str)> = [("buck-out/v2/gen/root/abc/p3/__p3__/f3.o", "dig_t3")]
+            let b3: Vec<u8> = fill_bytes(420, 33u8)
+            e3.put_ac("ac_t3", make_test_action_result(ac3.view_of()))
+            e3.put_cas("cas.v2", "dig_t3", b3.view_of())?
+            MockGha.set_forced_range_status(503u16)
+            let s3: TelemetrySummary = e3.flush()
+            MockGha.set_forced_range_status(0u16)
+            assert s3.compacted_packs_in == 0
+            assert s3.compacted_packs_out == 0
+            assert s3.evicted_packs == 0
+
+            // All 3 source packs and blobs must remain intact and readable on the next run.
+            let snap3: IndexSnapshot = load_index(std.path.join(std.path.join(root_tmp.path(), "t3"), "index.sqlite"))?
+            assert snap3.packs.len() == 3
+            let e4: Engine = Engine.new(EngineConfig {
+                gha: gha_cfg,
+                work_dir: std.path.join(root_tmp.path(), "t4"),
+                writable: false,
+                plan: plan_cfg,
+                quiesce_ms: 0,
+            })?
+            defer Engine.release(move e4)
+            e4.restore_index()
+            assert e4.get_cas("cas.v2", "dig_t1") == .Some(b1)
+            assert e4.get_cas("cas.v2", "dig_t2") == .Some(b2)
+            assert e4.get_cas("cas.v2", "dig_t3") == .Some(b3)
+
+            h_stop.shutdown()
+            std.tasks.Task.join_ok(move t_mock)
+        }
+    }
+}

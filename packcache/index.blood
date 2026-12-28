@@ -1,0 +1,413 @@
+/// SQLite index persistence via pure-Blood `pkg/bsqlite` plus zstd framing for
+/// compact GitHub Actions cache transport.
+namespace packcache
+
+/// Standard zstd frame magic (little-endian `0xFD2FB528`).
+priv const ZSTD_MAGIC_0: u8 = 0x28u8
+priv const ZSTD_MAGIC_1: u8 = 0xB5u8
+priv const ZSTD_MAGIC_2: u8 = 0x2Fu8
+priv const ZSTD_MAGIC_3: u8 = 0xFDu8
+
+/// Error raised while reading, writing, or compressing `index.sqlite`.
+@derive(std.Eq, std.Show)
+pub enum IndexError {
+    Sql { detail: str },
+    Io { detail: str },
+    Compress { detail: str },
+}
+
+/// Inline Action Cache entry stored directly inside `index.sqlite`.
+@derive(std.Eq, std.Show)
+pub struct AcRecord {
+    pub data: Vec<u8>
+    pub last_run: i64
+}
+
+/// Immutable packfile row persisted in the `packs` table.
+@derive(std.Eq, std.Show)
+pub struct PackRecord {
+    pub pack_id: str
+    pub size_bytes: u64
+    pub tier: i64
+    pub created_run: i64
+}
+
+/// Byte-range chunk row persisted in the `chunks` table.
+@derive(std.Eq, std.Show)
+pub struct ChunkRecord {
+    pub chunk_id: i64
+    pub pack_id: str
+    pub offset: u64
+    pub length: u64
+    pub uncompressed_len: u64
+    pub codec: i64
+    pub cohort: str
+    pub tier: i64
+}
+
+/// CAS blob pointer row persisted in the `cas_blobs` table.
+@derive(std.Eq, std.Show)
+pub struct CasRecord {
+    pub kind: str
+    pub digest: str
+    pub chunk_id: i64
+    pub in_offset: u64
+    pub length: u64
+    pub hit_count: i64
+    pub last_run: i64
+    pub read_seq: i64
+}
+
+/// Complete in-memory mirror of `index.sqlite` for lock-fast lookups and atomic saves.
+pub struct IndexSnapshot {
+    pub run_id: i64 = 0
+    pub next_chunk_id: i64 = 1
+    pub ac_blobs: Map<str, AcRecord> = Map.new()
+    pub packs: Map<str, PackRecord> = Map.new()
+    pub chunks: Map<i64, ChunkRecord> = Map.new()
+    pub cas_blobs: Map<str, CasRecord> = Map.new()
+    /// Reverse lookup `chunk_id -> [cas_key, ...]` for O(siblings) read-ahead unpacking.
+    pub chunk_members: Map<i64, Vec<str>> = Map.new()
+}
+
+/// Creates an empty index snapshot.
+pub fn IndexSnapshot.empty() -> IndexSnapshot {
+    IndexSnapshot {}
+}
+
+/// Formats the composite map key `"<kind>/<digest>"` for `cas_blobs`.
+pub fn cas_key(kind: str, digest: str) -> str {
+    "${kind}/${digest}"
+}
+
+/// Registers a `CasRecord` in both `cas_blobs` and the `chunk_members` reverse index.
+pub fn IndexSnapshot.put_cas(mut snap: IndexSnapshot, move rec: CasRecord) {
+    let key: str = cas_key(rec.kind, rec.digest)
+    let cid: i64 = rec.chunk_id
+    snap.cas_blobs.insert(key.clone(), move rec)
+    let members: Vec<str> = snap.chunk_members.remove(cid) ?? []
+    if !members.contains(key) {
+        members.push(key)
+    }
+    snap.chunk_members.insert(cid, move members)
+}
+
+/// Evicts a missing packfile along with all of its chunks and CAS blob rows (self-healing).
+pub fn IndexSnapshot.evict_pack(mut snap: IndexSnapshot, pack_id: str) -> u64 {
+    let _ = snap.packs.remove(pack_id)
+    let dead_chunks: Vec<i64> = []
+    for cid in snap.chunks.keys_view() {
+        if snap.chunks.get_view(cid) is .Some(ch) {
+            if ch.pack_id == pack_id {
+                dead_chunks.push(cid)
+            }
+        }
+    }
+    let removed_blobs: u64 = 0
+    for cid in dead_chunks {
+        let _ = snap.chunks.remove(cid)
+        if snap.chunk_members.remove(cid) is .Some(keys) {
+            for k in keys {
+                if snap.cas_blobs.remove(k) is .Some(_) {
+                    removed_blobs += 1
+                }
+            }
+        }
+    }
+    removed_blobs
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str fails { IndexError } {
+    let .Some(val) = rs.cell(row, col) else {
+        fail IndexError.Sql { detail: "missing text cell (${row}, ${col})" }
+    }
+    match val {
+        .Text(bytes) => try {
+            std.text.from_utf8_slice(bytes.view_of())?
+        } catch {
+            std.Malformed { .. } => fail IndexError.Sql { detail: "non-UTF8 text cell (${row}, ${col})" },
+        },
+        _ => fail IndexError.Sql { detail: "expected text cell (${row}, ${col})" },
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { IndexError } {
+    let .Some(val) = rs.cell(row, col) else {
+        fail IndexError.Sql { detail: "missing int cell (${row}, ${col})" }
+    }
+    match val {
+        .Int(v) => v,
+        _ => fail IndexError.Sql { detail: "expected int cell (${row}, ${col})" },
+    }
+}
+
+priv fn cell_blob(rs: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> fails { IndexError } {
+    let .Some(val) = rs.cell(row, col) else {
+        fail IndexError.Sql { detail: "missing blob cell (${row}, ${col})" }
+    }
+    match val {
+        .Blob(bytes) => bytes.clone(),
+        _ => fail IndexError.Sql { detail: "expected blob cell (${row}, ${col})" },
+    }
+}
+
+priv fn create_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { IndexError } {
+    let ddl: str = "PRAGMA journal_mode = DELETE;\nCREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS ac_blobs (digest TEXT PRIMARY KEY, data BLOB NOT NULL, last_run INTEGER NOT NULL);\nCREATE TABLE IF NOT EXISTS packs (pack_id TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL, tier INTEGER NOT NULL, created_run INTEGER NOT NULL);\nCREATE TABLE IF NOT EXISTS chunks (chunk_id INTEGER PRIMARY KEY, pack_id TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, uncompressed_len INTEGER NOT NULL, codec INTEGER NOT NULL, cohort TEXT NOT NULL, tier INTEGER NOT NULL);\nCREATE TABLE IF NOT EXISTS cas_blobs (kind TEXT NOT NULL, digest TEXT NOT NULL, chunk_id INTEGER NOT NULL, in_offset INTEGER NOT NULL, length INTEGER NOT NULL, hit_count INTEGER NOT NULL DEFAULT 0, last_run INTEGER NOT NULL DEFAULT 0, read_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (kind, digest));"
+    try {
+        let _ = db.exec(ddl)?
+    } catch {
+        e => fail IndexError.Sql { detail: std.text.show(e) },
+    }
+}
+
+/// Opens `path` with `bsqlite` and loads all index tables into an in-memory snapshot.
+/// Returns an empty snapshot if `path` does not exist yet.
+pub fn load_index(path: str) -> IndexSnapshot needs { std.sys.Fs } fails { IndexError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail IndexError.Io { detail: std.text.show(e) },
+    }
+    if !exists {
+        return IndexSnapshot.empty()
+    }
+    let db: bsqlite.Database = try {
+        bsqlite.Database.open_rw(path)?
+    } catch {
+        e => fail IndexError.Sql { detail: std.text.show(e) },
+    }
+    defer bsqlite.Database.close(move db)
+    create_schema(mut db)?
+    let snap: IndexSnapshot = IndexSnapshot.empty()
+    let rs_meta: bsqlite.RowSet = try {
+        db.query("SELECT key, value FROM meta")?
+    } catch {
+        e => fail IndexError.Sql { detail: std.text.show(e) },
+    }
+    for i in 0..rs_meta.len() {
+        let k: str = cell_str(rs_meta, i, 0)?
+        let v: str = cell_str(rs_meta, i, 1)?
+        if k == "run_id" {
+            snap.run_id = std.num.parse_i64(v) ?? 0
+        } else if k == "next_chunk_id" {
+            let parsed: i64 = std.num.parse_i64(v) ?? 1
+            if parsed > snap.next_chunk_id {
+                snap.next_chunk_id = parsed
+            }
+        }
+    }
+    let rs_ac: bsqlite.RowSet = try {
+        db.query("SELECT digest, data, last_run FROM ac_blobs")?
+    } catch {
+        e => fail IndexError.Sql { detail: std.text.show(e) },
+    }
+    for i in 0..rs_ac.len() {
+        let digest: str = cell_str(rs_ac, i, 0)?
+        let data: Vec<u8> = cell_blob(rs_ac, i, 1)?
+        let last_run: i64 = cell_i64(rs_ac, i, 2)?
+        snap.ac_blobs.insert(digest, AcRecord { data, last_run })
+    }
+    let rs_packs: bsqlite.RowSet = try {
+        db.query("SELECT pack_id, size_bytes, tier, created_run FROM packs")?
+    } catch {
+        e => fail IndexError.Sql { detail: std.text.show(e) },
+    }
+    for i in 0..rs_packs.len() {
+        let pack_id: str = cell_str(rs_packs, i, 0)?
+        let size_bytes: u64 = cell_i64(rs_packs, i, 1)?.to_u64()
+        let tier: i64 = cell_i64(rs_packs, i, 2)?
+        let created_run: i64 = cell_i64(rs_packs, i, 3)?
+        snap.packs.insert(pack_id.clone(), PackRecord { pack_id, size_bytes, tier, created_run })
+    }
+    let rs_chunks: bsqlite.RowSet = try {
+        db.query("SELECT chunk_id, pack_id, offset, length, uncompressed_len, codec, cohort, tier FROM chunks")?
+    } catch {
+        e => fail IndexError.Sql { detail: std.text.show(e) },
+    }
+    for i in 0..rs_chunks.len() {
+        let chunk_id: i64 = cell_i64(rs_chunks, i, 0)?
+        let pack_id: str = cell_str(rs_chunks, i, 1)?
+        let offset: u64 = cell_i64(rs_chunks, i, 2)?.to_u64()
+        let length: u64 = cell_i64(rs_chunks, i, 3)?.to_u64()
+        let uncompressed_len: u64 = cell_i64(rs_chunks, i, 4)?.to_u64()
+        let codec: i64 = cell_i64(rs_chunks, i, 5)?
+        let cohort: str = cell_str(rs_chunks, i, 6)?
+        let tier: i64 = cell_i64(rs_chunks, i, 7)?
+        if chunk_id >= snap.next_chunk_id {
+            snap.next_chunk_id = chunk_id + 1
+        }
+        snap.chunks.insert(chunk_id, ChunkRecord {
+            chunk_id,
+            pack_id,
+            offset,
+            length,
+            uncompressed_len,
+            codec,
+            cohort,
+            tier,
+        })
+    }
+    let rs_cas: bsqlite.RowSet = try {
+        db.query("SELECT kind, digest, chunk_id, in_offset, length, hit_count, last_run, read_seq FROM cas_blobs")?
+    } catch {
+        e => fail IndexError.Sql { detail: std.text.show(e) },
+    }
+    for i in 0..rs_cas.len() {
+        let kind: str = cell_str(rs_cas, i, 0)?
+        let digest: str = cell_str(rs_cas, i, 1)?
+        let chunk_id: i64 = cell_i64(rs_cas, i, 2)?
+        let in_offset: u64 = cell_i64(rs_cas, i, 3)?.to_u64()
+        let length: u64 = cell_i64(rs_cas, i, 4)?.to_u64()
+        let hit_count: i64 = cell_i64(rs_cas, i, 5)?
+        let last_run: i64 = cell_i64(rs_cas, i, 6)?
+        let read_seq: i64 = cell_i64(rs_cas, i, 7)?
+        snap.put_cas(CasRecord {
+            kind,
+            digest,
+            chunk_id,
+            in_offset,
+            length,
+            hit_count,
+            last_run,
+            read_seq,
+        })
+    }
+    snap
+}
+
+/// Writes `snap` cleanly to a fresh SQLite 3 file via `bsqlite` inside one transaction
+/// and atomically renames it onto `path` (eliminating freelist bloat and sidecar files).
+pub fn save_index(path: str, snap: IndexSnapshot) needs { std.sys.Fs } fails { IndexError } {
+    let tmp_path: str = "${path}.tmp"
+    let tmp_exists: bool = try {
+        std.sys.Fs.exists(tmp_path)?
+    } catch {
+        e => fail IndexError.Io { detail: std.text.show(e) },
+    }
+    if tmp_exists {
+        try {
+            std.sys.Fs.remove(tmp_path)?
+        } catch {
+            e => fail IndexError.Io { detail: std.text.show(e) },
+        }
+    }
+    {
+        let db: bsqlite.Database = try {
+            bsqlite.Database.open_rw(tmp_path)?
+        } catch {
+            e => fail IndexError.Sql { detail: std.text.show(e) },
+        }
+        defer bsqlite.Database.close(move db)
+        create_schema(mut db)?
+        try {
+            let _ = db.exec("BEGIN")?
+            let m1: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Text(std.bytes.of_str("run_id")),
+                bsqlite.OwnedVal.Text(std.bytes.of_str("${snap.run_id}")),
+            ]
+            let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", m1.view_of())?
+            let m2: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Text(std.bytes.of_str("next_chunk_id")),
+                bsqlite.OwnedVal.Text(std.bytes.of_str("${snap.next_chunk_id}")),
+            ]
+            let _ = db.exec_params("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", m2.view_of())?
+            for digest in snap.ac_blobs.keys_view() {
+                if snap.ac_blobs.get_view(digest) is .Some(rec) {
+                    let params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Text(std.bytes.of_str(digest)),
+                        bsqlite.OwnedVal.Blob(rec.data.clone()),
+                        bsqlite.OwnedVal.Int(rec.last_run),
+                    ]
+                    let _ = db.exec_params(
+                        "INSERT OR REPLACE INTO ac_blobs(digest, data, last_run) VALUES(?, ?, ?)",
+                        params.view_of(),
+                    )?
+                }
+            }
+            for pid in snap.packs.keys_view() {
+                if snap.packs.get_view(pid) is .Some(p) {
+                    let params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Text(std.bytes.of_str(p.pack_id)),
+                        bsqlite.OwnedVal.Int(p.size_bytes.to_i64()),
+                        bsqlite.OwnedVal.Int(p.tier),
+                        bsqlite.OwnedVal.Int(p.created_run),
+                    ]
+                    let _ = db.exec_params(
+                        "INSERT OR REPLACE INTO packs(pack_id, size_bytes, tier, created_run) VALUES(?, ?, ?, ?)",
+                        params.view_of(),
+                    )?
+                }
+            }
+            for cid in snap.chunks.keys_view() {
+                if snap.chunks.get_view(cid) is .Some(ch) {
+                    let params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Int(ch.chunk_id),
+                        bsqlite.OwnedVal.Text(std.bytes.of_str(ch.pack_id)),
+                        bsqlite.OwnedVal.Int(ch.offset.to_i64()),
+                        bsqlite.OwnedVal.Int(ch.length.to_i64()),
+                        bsqlite.OwnedVal.Int(ch.uncompressed_len.to_i64()),
+                        bsqlite.OwnedVal.Int(ch.codec),
+                        bsqlite.OwnedVal.Text(std.bytes.of_str(ch.cohort)),
+                        bsqlite.OwnedVal.Int(ch.tier),
+                    ]
+                    let _ = db.exec_params(
+                        "INSERT OR REPLACE INTO chunks(chunk_id, pack_id, offset, length, uncompressed_len, codec, cohort, tier) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                        params.view_of(),
+                    )?
+                }
+            }
+            for key in snap.cas_blobs.keys_view() {
+                if snap.cas_blobs.get_view(key) is .Some(cb) {
+                    let params: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Text(std.bytes.of_str(cb.kind)),
+                        bsqlite.OwnedVal.Text(std.bytes.of_str(cb.digest)),
+                        bsqlite.OwnedVal.Int(cb.chunk_id),
+                        bsqlite.OwnedVal.Int(cb.in_offset.to_i64()),
+                        bsqlite.OwnedVal.Int(cb.length.to_i64()),
+                        bsqlite.OwnedVal.Int(cb.hit_count),
+                        bsqlite.OwnedVal.Int(cb.last_run),
+                        bsqlite.OwnedVal.Int(cb.read_seq),
+                    ]
+                    let _ = db.exec_params(
+                        "INSERT OR REPLACE INTO cas_blobs(kind, digest, chunk_id, in_offset, length, hit_count, last_run, read_seq) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                        params.view_of(),
+                    )?
+                }
+            }
+            let _ = db.exec("COMMIT")?
+        } catch {
+            e => fail IndexError.Sql { detail: std.text.show(e) },
+        }
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        e => fail IndexError.Io { detail: std.text.show(e) },
+    }
+}
+
+/// Compresses raw `index.sqlite` bytes with zstd before uploading to GitHub Actions Cache.
+pub fn compress_index_bytes(raw: [u8]) -> Vec<u8> {
+    std.compress.zstd.compress(raw)
+}
+
+/// Decompresses a zstd-compressed `index.sqlite` payload, passing through uncompressed
+/// SQLite bytes unchanged for resilience.
+pub fn decompress_index_bytes(data: [u8], max_out: u64) -> Vec<u8> fails { IndexError } {
+    if data.len() >= 4
+        && data[0] == ZSTD_MAGIC_0
+        && data[1] == ZSTD_MAGIC_1
+        && data[2] == ZSTD_MAGIC_2
+        && data[3] == ZSTD_MAGIC_3 {
+        return try {
+            std.compress.zstd.decompress(data, max_out)?
+        } catch {
+            e => fail IndexError.Compress { detail: std.text.show(e) },
+        }
+    }
+    let copy: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        copy.push(b)
+    }
+    copy
+}

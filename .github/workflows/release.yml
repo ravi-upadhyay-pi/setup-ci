@@ -1,0 +1,53 @@
+name: Release
+on:
+  push:
+    branches: [main]
+    paths: ['packcache/**', '.buckconfig', '.github/workflows/release.yml']
+  workflow_dispatch:
+concurrency:
+  group: release-packcache
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  # Builds and smoke-tests one compressed `packcache` binary per supported runner platform.
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { runner: ubuntu-latest, platform: linux-x64 }
+          - { runner: ubuntu-24.04-arm, platform: linux-arm64 }
+          - { runner: macos-15, platform: darwin-arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./buck2
+        with:
+          cache-key-prefix: setup-ci-packcache-${{ matrix.platform }}
+      - run: |
+          bin=$(buck2 build //packcache:packcache --show-simple-output)
+          "$bin" --help >/dev/null
+          gzip -9 -c "$bin" > "packcache-${{ matrix.platform }}.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packcache-${{ matrix.platform }}
+          path: packcache-${{ matrix.platform }}.gz
+  # Points the rolling `packcache-latest` release at this commit once every platform has built.
+  publish:
+    needs: [build]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packcache-*
+          merge-multiple: true
+          path: dist
+      - run: |
+          gh release view packcache-latest >/dev/null 2>&1 || gh release create packcache-latest --target "$GITHUB_SHA" --title packcache-latest --notes 'Rolling `packcache` build of `main`.'
+          gh release upload packcache-latest dist/packcache-*.gz --clobber
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/packcache-latest" -f sha="$GITHUB_SHA" -F force=true

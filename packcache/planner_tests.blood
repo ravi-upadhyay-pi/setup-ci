@@ -1,0 +1,160 @@
+/// Unit tests for locality-aware chunking, large-blob isolation, LZ4/raw encoding,
+/// packfile slicing, and hot/cold compaction planning.
+namespace packcache
+
+priv fn test_plan_cfg() -> PlanConfig {
+    PlanConfig {
+        large_blob_bytes: 2000,
+        target_chunk_bytes: 2000,
+        min_seal_bytes: 1500,
+        max_pack_bytes: 5000,
+        small_pack_threshold_bytes: 1000,
+        compact_max_small_packs: 2,
+    }
+}
+
+priv fn blob(digest: str, size: u64, cohort: str, action_id: u64, seq: u64) -> StagedBlob {
+    StagedBlob { kind: "cas.v2", digest: digest.clone(), size, cohort: cohort.clone(), action_id, arrival_seq: seq }
+}
+
+test "large blobs are isolated into 1-blob chunks" {
+    let cfg: PlanConfig = test_plan_cfg()
+    let items: Vec<StagedBlob> = [
+        blob("big1", 2500, "root/crates/cli", 1, 1),
+        blob("sm1", 400, "root/crates/cli", 1, 2),
+        blob("sm2", 400, "root/crates/cli", 1, 3),
+    ]
+    let chunks: Vec<PlannedChunk> = plan_chunks(items.view_of(), cfg)
+    assert chunks.len() == 2
+    assert chunks[0].blobs.len() == 1
+    assert chunks[0].blobs[0].digest == "big1"
+    assert chunks[0].blobs[0].in_offset == 0
+    assert chunks[1].blobs.len() == 2
+    assert chunks[1].uncompressed_len == 800
+}
+
+test "small sibling packages bubble up and coalesce under parent cohort" {
+    let cfg: PlanConfig = test_plan_cfg()
+    let items: Vec<StagedBlob> = [
+        blob("a1", 800, "root/crates/alpha", 1, 1),
+        blob("b1", 900, "root/crates/beta", 2, 2),
+        blob("c1", 1600, "third_party/serde", 3, 3),
+    ]
+    let chunks: Vec<PlannedChunk> = plan_chunks(items.view_of(), cfg)
+    // `alpha` (800) + `beta` (900) bubble up to `root/crates` (1700 >= 1500) and seal together,
+    // while `third_party/serde` (1600 >= 1500) seals in its own cell without mixing.
+    assert chunks.len() == 2
+    let found_coalesced: bool = false
+    let found_tp: bool = false
+    for ch in chunks {
+        if ch.cohort == "root/crates" {
+            assert ch.blobs.len() == 2
+            assert ch.uncompressed_len == 1700
+            found_coalesced = true
+        } else if ch.cohort == "third_party/serde" {
+            assert ch.blobs.len() == 1
+            assert ch.uncompressed_len == 1600
+            found_tp = true
+        }
+    }
+    assert found_coalesced
+    assert found_tp
+}
+
+test "action atoms stay together and chunks slice into bounded packfiles" {
+    let cfg: PlanConfig = test_plan_cfg()
+    let items: Vec<StagedBlob> = [
+        blob("x1", 600, "root/pkg", 10, 1),
+        blob("x2", 600, "root/pkg", 10, 2),
+        blob("y1", 600, "root/pkg", 11, 3),
+        blob("y2", 600, "root/pkg", 11, 4),
+        blob("z1", 1800, "root/other", 12, 5),
+        blob("w1", 1800, "root/third", 13, 6),
+    ]
+    let chunks: Vec<PlannedChunk> = plan_chunks(items.view_of(), cfg)
+    // Action 10 (1200) + Action 11 (1200) exceed target (2000), so each action stays intact in its own chunk.
+    let packs: Vec<PlannedPack> = plan_packs(move chunks, cfg)
+    assert packs.len() >= 2
+    let total_blobs: u64 = 0
+    for p in packs {
+        assert p.est_bytes <= cfg.max_pack_bytes
+        for ch in p.chunks {
+            total_blobs += ch.blobs.len()
+        }
+    }
+    assert total_blobs == 6
+}
+
+test "encode_chunk_payload picks lz4 for compressible data and raw for tiny or incompressible data" {
+    let rep: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0..4096 {
+        rep.push(65u8)
+    }
+    let (wire_c, codec_c): (Vec<u8>, i64) = encode_chunk_payload(rep.view_of())
+    assert codec_c == CHUNK_CODEC_LZ4
+    assert wire_c.len() < rep.len() / 2
+    let dec_c: Vec<u8> = decode_chunk_payload(wire_c.view_of(), codec_c, rep.len())?
+    assert dec_c == rep
+
+    let tiny: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let (wire_r, codec_r): (Vec<u8>, i64) = encode_chunk_payload(tiny.view_of())
+    assert codec_r == CHUNK_CODEC_RAW
+    let dec_r: Vec<u8> = decode_chunk_payload(wire_r.view_of(), codec_r, tiny.len())?
+    assert dec_r == tiny
+}
+
+test "plan_compaction promotes hot blobs by read_seq, merges cold, and drops dead blobs" {
+    let cfg: PlanConfig = test_plan_cfg()
+    let packs_below: Vec<PackSummary> = [
+        PackSummary { pack_id: "p1", size_bytes: 500, tier: 0 },
+        PackSummary { pack_id: "p2", size_bytes: 500, tier: 0 },
+    ]
+    let none_plan: CompactionPlan = plan_compaction(packs_below.view_of(), [], cfg)
+    assert none_plan.source_pack_ids.len() == 0
+
+    let packs_over: Vec<PackSummary> = [
+        PackSummary { pack_id: "p1", size_bytes: 500, tier: 0 },
+        PackSummary { pack_id: "p2", size_bytes: 500, tier: 0 },
+        PackSummary { pack_id: "p3", size_bytes: 500, tier: 0 },
+        PackSummary { pack_id: "big_keep", size_bytes: 4000, tier: 0 },
+    ]
+    let cands: Vec<CompactCandidateBlob> = [
+        CompactCandidateBlob { kind: "cas.v2", digest: "hot_second", pack_id: "p1", size: 200, cohort: "root/a", hit_count: 3, read_seq: 20, referenced: true },
+        CompactCandidateBlob { kind: "cas.v2", digest: "hot_first", pack_id: "p2", size: 200, cohort: "root/b", hit_count: 1, read_seq: 5, referenced: true },
+        CompactCandidateBlob { kind: "cas.v2", digest: "cold_live", pack_id: "p3", size: 300, cohort: "root/c", hit_count: 0, read_seq: 0, referenced: true },
+        CompactCandidateBlob { kind: "cas.v2", digest: "dead_unreferenced", pack_id: "p3", size: 300, cohort: "root/c", hit_count: 0, read_seq: 0, referenced: false },
+        CompactCandidateBlob { kind: "cas.v2", digest: "untouched_big_pack", pack_id: "big_keep", size: 4000, cohort: "root/z", hit_count: 0, read_seq: 0, referenced: true },
+    ]
+    let plan: CompactionPlan = plan_compaction(packs_over.view_of(), cands.view_of(), cfg)
+    assert plan.source_pack_ids.len() == 3
+    assert plan.dropped_dead_blobs == 1
+    assert plan.hot_packs.len() == 1
+    assert plan.hot_packs[0].tier == 1
+    assert plan.hot_packs[0].chunks.len() == 1
+    assert plan.hot_packs[0].chunks[0].blobs.len() == 2
+    assert plan.hot_packs[0].chunks[0].blobs[0].digest == "hot_first"
+    assert plan.hot_packs[0].chunks[0].blobs[1].digest == "hot_second"
+    assert plan.cold_packs.len() == 1
+    assert plan.cold_packs[0].tier == 0
+    assert plan.cold_packs[0].chunks[0].blobs.len() == 1
+    assert plan.cold_packs[0].chunks[0].blobs[0].digest == "cold_live"
+}
+
+test "cas size histogram buckets sizes and formats summary report" {
+    let sizes: Vec<u64> = [512, 1024, 2048, 8192, 20_000, 65_536, 500_000, 3_000_000]
+    let hist: Vec<SizeHistogramBucket> = build_cas_size_histogram(sizes.view_of())
+    assert hist.len() == 7
+    assert hist[0].label == "<=1KiB" && hist[0].count == 2
+    assert hist[1].label == "1-4KiB" && hist[1].count == 1
+    assert hist[2].label == "4-16KiB" && hist[2].count == 1
+    assert hist[3].label == "16-32KiB" && hist[3].count == 1
+    assert hist[4].label == "32-128KiB" && hist[4].count == 1
+    assert hist[5].label == "128KiB-2MiB" && hist[5].count == 1
+    assert hist[6].label == ">2MiB" && hist[6].count == 1
+    let t: Telemetry = Telemetry.new()
+    let summary: TelemetrySummary = t.summary(move hist)
+    let report: str = summary.format_report()
+    assert report.contains("cas_size_histogram (total=8 blobs")
+    assert report.contains("<=1KiB")
+    assert report.contains(">2MiB")
+}

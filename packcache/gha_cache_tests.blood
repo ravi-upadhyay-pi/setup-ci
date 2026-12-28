@@ -1,0 +1,93 @@
+/// Tests for the GitHub Actions Cache v2 client: single-file executables, chunked uploads and retries.
+namespace packcache
+
+test "save_file and restore_file round-trip an executable and tolerate duplicates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(test_reactor_cfg()), MockGhaMem } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-tool-")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let src: str = std.path.join(tmp.path(), "src")
+        let dest: str = std.path.join(tmp.path(), "dest")
+        std.sys.Fs.write(src, fill_bytes(4096, 3u8))?
+        with_mock_gha({ gha =>
+            assert !restore_file(gha, "tool-1", dest)?
+            assert !std.sys.Fs.exists(dest)?
+            assert save_file(gha, "tool-1", src)? == UploadOutcome { already_exists: false, bytes: 4096 }
+            assert save_file(gha, "tool-1", src)?.already_exists
+            assert restore_file(gha, "tool-1", dest)?
+        })
+        assert std.sys.Fs.read(dest)? == fill_bytes(4096, 3u8)
+        assert (std.sys.Fs.stat(dest)?.mode & 511u16) == 493u16
+    }
+}
+
+test "save_file uploads files over 32 MiB as ordered Azure blocks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(test_reactor_cfg()), MockGhaMem } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-big-")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let src: str = std.path.join(tmp.path(), "src")
+        let dest: str = std.path.join(tmp.path(), "dest")
+        let size: u64 = 33 * 1024 * 1024 + 7
+        let data: Vec<u8> = Vec.with_capacity(size)
+        for i in 0..size {
+            data.push(((i / 65_536) % 251).to_u8())
+        }
+        std.sys.Fs.write(src, data)?
+        with_mock_gha({ gha =>
+            assert save_file(gha, "big", src)? == UploadOutcome { already_exists: false, bytes: size }
+            assert restore_file(gha, "big", dest)?
+        })
+        assert MockGha.block_put_count() == 3
+        assert std.sys.Fs.read(dest)? == data
+    }
+}
+
+test "Twirp calls retry 503 but fail fast on 403 and exhaust after three attempts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(test_reactor_cfg()), MockGhaMem } {
+        with_mock_gha({ gha =>
+            let stats: TwirpStats = TwirpStats {}
+            MockGha.fail_next_twirp_calls(503u16, 2)
+            assert get_download_url(gha, "missing", [], mut stats)?.is_none()
+            assert MockGha.twirp_call_count() == 3
+            assert stats.calls == 3
+            MockGha.fail_next_twirp_calls(403u16, 1)
+            let denied: Result<Option<DownloadLookup>, CacheError> = try get_download_url(gha, "missing", [], mut stats)
+            assert denied is .Err(.Http { status: 403u16, .. })
+            assert MockGha.twirp_call_count() == 4
+            MockGha.fail_next_twirp_calls(503u16, 3)
+            let exhausted: Result<Option<DownloadLookup>, CacheError> = try get_download_url(gha, "missing", [], mut stats)
+            assert exhausted is .Err(.Http { status: 503u16, .. })
+            assert MockGha.twirp_call_count() == 7
+        })
+    }
+}
+
+test "client errors never reveal the SAS token of a signed URL" {
+    let blob: str = "https://example.blob.core.windows.net/cache/blob"
+    let signed: str = "${blob}?se=2026&sp=rw&sig=secret-sas-token"
+    let kinds: Vec<http.RequestError> = [
+        .Timeout { phase: .Total },
+        .Transport { detail: "connection reset" },
+        .InvalidUrl { detail: "bad url: ${signed}" },
+        .Downgrade { target: signed.clone() },
+        .BadRedirect { detail: "cannot follow ${signed}" },
+    ]
+    for kind in kinds {
+        let text: str = redact_client_error(http.ClientError.Request { method: .Get, url: signed.clone(), kind: kind.clone() })
+        assert text.starts_with("GET ${blob}: ")
+        assert !text.contains("secret-sas-token")
+        assert !text.contains("?se=")
+    }
+    let response: str = redact_client_error(http.ClientError.Response {
+        method: .Put,
+        url: signed.clone(),
+        status: 200u16,
+        headers: http.ClientHeaders.new(),
+        body: [],
+        kind: .Malformed { detail: "bad reply from ${signed}" },
+    })
+    assert response.starts_with("PUT ${blob}: HTTP 200 ")
+    assert !response.contains("secret-sas-token")
+    assert !response.contains("?se=")
+    assert strip_query("${blob}#sig=secret-sas-token") == blob
+    assert strip_query(blob) == blob
+}

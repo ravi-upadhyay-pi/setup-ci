@@ -1,0 +1,1246 @@
+/// Core packcache state machine: in-memory SQLite mirror, per-chunk/per-pack singleflight,
+/// sibling read-ahead cache, self-healing 404 eviction, and flush-time packing + compaction.
+namespace packcache
+
+/// Maximum index.sqlite download size (compressed) accepted at startup.
+priv const MAX_INDEX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024
+
+/// Maximum decompressed index.sqlite size accepted at startup.
+priv const MAX_INDEX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024
+
+/// Maximum `Tree` blob size decompressed while resolving `OutputDirectory` cohorts.
+priv const MAX_TREE_DECOMPRESS_BYTES: u64 = 32 * 1024 * 1024
+
+/// Runtime configuration for an `Engine` instance.
+@derive(std.Eq, std.Show)
+pub struct EngineConfig {
+    pub gha: GhaCacheConfig
+    pub work_dir: str
+    pub writable: bool
+    pub plan: PlanConfig = PlanConfig.default()
+    pub quiesce_ms: u64 = 1_500
+}
+
+/// Newly staged CAS blob buffered on local disk awaiting `/_flush`.
+priv struct StagedEntry {
+    priv kind: str
+    priv digest: str
+    priv size: u64
+    priv arrival_seq: u64
+}
+
+/// Snapshot of a chunk and its sibling blobs captured before releasing the engine lock.
+priv struct FetchTask {
+    priv chunk: ChunkRecord
+    priv target_in_offset: u64
+    priv target_length: u64
+    priv members: Vec<CasRecord>
+    priv cached_pack_url: Option<str>
+}
+
+/// Outcome of inspecting local/index state on a `GET /cas(.v2)/<hash>` lookup.
+priv enum GetPlan {
+    ReadStaged { path: str },
+    ReadReadahead { path: str },
+    WaitInFlight,
+    FetchChunk { task: FetchTask },
+    Miss,
+}
+
+/// Outcome of resolving a packfile's signed download URL under singleflight.
+priv enum PackUrlStep {
+    Ready { url: str },
+    WaitInFlight,
+    Lookup { pack_key: str, gha: GhaCacheConfig },
+}
+
+/// Distinguishes a genuine evicted/missing pack from a transient transport failure.
+priv enum PackUrlResult {
+    Found { url: str },
+    Missing,
+    Error,
+}
+
+/// Distinguishes a blob hit, genuine 404/eviction miss, and transient read failure.
+priv enum CasReadResult {
+    Found { bytes: Vec<u8> },
+    Missing,
+    TransientError,
+}
+
+/// Set of CAS digests reachable from surviving `ac_blobs` (including `OutputDirectory` trees).
+priv struct LiveDigestSet {
+    priv digests: Set<str>
+    /// True when any `ActionResult`, `Tree`, or `Directory` failed to expand cleanly;
+    /// compaction conservatively retains all blobs rather than silently dropping live data.
+    priv incomplete: bool
+}
+
+/// Mutable state shared across HTTP workers via `std.sync.Shared<std.sync.Mutex<EngineState>>`.
+priv struct EngineState {
+    priv config: EngineConfig
+    priv snap: IndexSnapshot
+    priv telemetry: Telemetry
+    priv staged_cas: Map<str, StagedEntry> = Map.new()
+    priv new_ac_digests: Vec<str> = []
+    priv cached_local_cas: Set<str> = Set.new()
+    priv pack_urls: Map<str, str> = Map.new()
+    priv in_flight_chunks: Set<i64> = Set.new()
+    priv in_flight_packs: Set<str> = Set.new()
+    priv next_arrival_seq: u64 = 1
+    priv next_read_seq: i64 = 1
+    priv index_dirty: bool = false
+    priv flushed: bool = false
+    priv last_write_ns: u64 = 0
+}
+
+/// Shareable handle wrapping the mutex-guarded engine state (non-`Discard` via `Shared`;
+/// call `share` / `release`).
+pub struct Engine {
+    priv inner: std.sync.Shared<std.sync.Mutex<EngineState>>
+}
+
+/// Creates a fresh engine, preparing its local staging and read-ahead directories.
+pub fn Engine.new(move config: EngineConfig) -> Engine needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(config.work_dir)?
+    std.sys.Fs.make_dir_all("${config.work_dir}/staging")?
+    std.sys.Fs.make_dir_all("${config.work_dir}/cache")?
+    let state: EngineState = EngineState {
+        config,
+        snap: IndexSnapshot.empty(),
+        telemetry: Telemetry.new(),
+    }
+    Engine { inner: std.sync.Shared.new_mutex<EngineState>(move state) }
+}
+
+/// Releases one reference to the engine handle.
+pub fn Engine.release(move e: Engine) {
+    let Engine { inner } = move e
+    std.sync.Shared.release_mutex(move inner)
+}
+
+priv fn blob_file_name(kind: str, digest: str) -> str {
+    let safe_kind: str = if kind == "cas.v2" { "casv2" } else { "cas" }
+    "${safe_kind}_${digest}"
+}
+
+priv fn staging_path(work_dir: str, kind: str, digest: str) -> str {
+    "${work_dir}/staging/${blob_file_name(kind, digest)}"
+}
+
+priv fn cache_path(work_dir: str, kind: str, digest: str) -> str {
+    "${work_dir}/cache/${blob_file_name(kind, digest)}"
+}
+
+priv fn index_db_path(work_dir: str) -> str {
+    "${work_dir}/index.sqlite"
+}
+
+priv fn pack_cache_key(prefix: str, pack_id: str) -> str {
+    "${prefix}-pack-${pack_id}"
+}
+
+priv fn index_restore_prefix(prefix: str) -> str {
+    "${prefix}-index-"
+}
+
+priv fn apply_twirp_stats(mut t: Telemetry, delta: TwirpStats) {
+    t.twirp_calls += delta.calls
+    t.twirp_429s += delta.rate_limited
+}
+
+/// Downloads, decompresses, and opens the latest `index.sqlite` snapshot from GitHub Cache v2.
+/// Returns `.None` on cache miss or restore failure (logging diagnostics to stderr).
+priv fn download_and_load_index(
+    gha: GhaCacheConfig,
+    work_dir: str,
+    mut stats: TwirpStats,
+) -> Option<(IndexSnapshot, u64)> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let prefix: str = index_restore_prefix(gha.key_prefix)
+    let exact_probe: str = "${prefix}latest"
+    let restore_keys: Vec<str> = [prefix]
+    let lookup_opt: Option<DownloadLookup> = match (try get_download_url(gha, exact_probe, restore_keys.view_of(), mut stats)) {
+        .Ok(opt) => opt,
+        .Err(ce) => {
+            std.sys.Stdio.eprintln("packcache: startup index lookup failed (starting cold): ${std.text.show(ce)}")
+            return .None
+        },
+    }
+    let .Some(lookup) = lookup_opt else { return .None }
+    let wire: Vec<u8> = match (try azure_download_full(lookup.signed_url, MAX_INDEX_DOWNLOAD_BYTES)) {
+        .Ok(bytes) => move bytes,
+        .Err(ce) => {
+            std.sys.Stdio.eprintln("packcache: failed to download index.sqlite (starting cold): ${std.text.show(ce)}")
+            return .None
+        },
+    }
+    let raw_db: Vec<u8> = match (try decompress_index_bytes(wire.view_of(), MAX_INDEX_DECOMPRESSED_BYTES)) {
+        .Ok(bytes) => move bytes,
+        .Err(ie) => {
+            std.sys.Stdio.eprintln("packcache: failed to decompress index.sqlite (starting cold): ${std.text.show(ie)}")
+            return .None
+        },
+    }
+    let raw_len: u64 = raw_db.len()
+    let db_path: str = index_db_path(work_dir)
+    if (try std.sys.Fs.write_atomic(db_path, raw_db.view_of())) is .Err(ioe) {
+        std.sys.Stdio.eprintln("packcache: failed to write restored index.sqlite: ${std.text.show(ioe)}")
+        return .None
+    }
+    match (try load_index(db_path)) {
+        .Ok(loaded) => .Some((move loaded, raw_len)),
+        .Err(ie) => {
+            std.sys.Stdio.eprintln("packcache: failed to open restored index.sqlite (starting cold): ${std.text.show(ie)}")
+            .None
+        },
+    }
+}
+
+/// Restores the latest `index.sqlite` once at startup via a single Twirp prefix lookup.
+/// Falls back cleanly to a cold empty index on cache miss or transient restore failure.
+pub fn Engine.restore_index(e: Engine) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let (gha, work_dir): (GhaCacheConfig, str) = std.sync.Shared.with_mutex(e.inner, { s =>
+        (s.config.gha.clone(), s.config.work_dir.clone())
+    })
+    let stats: TwirpStats = TwirpStats {}
+    let restored_snap: Option<(IndexSnapshot, u64)> = download_and_load_index(gha, work_dir, mut stats)
+    let elapsed_ms: u64 = timer.elapsed_ms()
+    std.sync.Shared.with_mutex(e.inner, { mut s =>
+        apply_twirp_stats(mut s.telemetry, stats)
+        s.telemetry.startup_restore_ms = elapsed_ms
+        match move restored_snap {
+            .Some((loaded, raw_len)) => {
+                s.snap = move loaded
+                s.snap.run_id += 1
+                s.telemetry.startup_index_hit = true
+                s.telemetry.startup_index_bytes = raw_len
+            },
+            .None => {
+                s.snap.run_id = 1
+                s.telemetry.startup_index_hit = false
+                s.telemetry.startup_index_bytes = 0
+            },
+        }
+    })
+}
+
+/// Serves `GET /ac/<hash>` directly from inline SQLite state with zero network calls.
+pub fn Engine.get_ac(e: Engine, digest: str) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex(e.inner, { mut s =>
+        match s.snap.ac_blobs.get_view(digest) {
+            .Some(rec) => {
+                s.telemetry.ac_hits += 1
+                .Some(rec.data.clone())
+            },
+            .None => {
+                s.telemetry.ac_misses += 1
+                .None
+            },
+        }
+    })
+}
+
+/// Serves `HEAD /ac/<hash>` directly from inline SQLite state with zero network calls.
+pub fn Engine.head_ac(e: Engine, digest: str) -> Option<u64> {
+    std.sync.Shared.with_mutex(e.inner, { mut s =>
+        match s.snap.ac_blobs.get_view(digest) {
+            .Some(rec) => {
+                s.telemetry.ac_hits += 1
+                .Some(rec.data.len())
+            },
+            .None => {
+                s.telemetry.ac_misses += 1
+                .None
+            },
+        }
+    })
+}
+
+/// Upserts an `ActionResult` protobuf directly into `ac_blobs`.
+pub fn Engine.put_ac(e: Engine, digest: str, move data: Vec<u8>) needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(e.inner, { mut s =>
+        let run_id: i64 = s.snap.run_id
+        s.snap.ac_blobs.insert(digest.clone(), AcRecord { data, last_run: run_id })
+        s.new_ac_digests.push(digest.clone())
+        s.telemetry.ac_puts += 1
+        s.index_dirty = true
+        s.last_write_ns = now_ns
+    })
+}
+
+/// Serves `HEAD /cas(.v2)/<hash>` from staged writes or SQLite state with zero network calls.
+pub fn Engine.head_cas(e: Engine, kind: str, digest: str) -> Option<u64> {
+    let key: str = cas_key(kind, digest)
+    std.sync.Shared.with_mutex(e.inner, { mut s =>
+        if s.staged_cas.get_view(key) is .Some(st) {
+            s.telemetry.cas_head_hits += 1
+            return .Some(st.size)
+        }
+        if s.snap.cas_blobs.get_view(key) is .Some(cb) {
+            s.telemetry.cas_head_hits += 1
+            return .Some(cb.length)
+        }
+        s.telemetry.cas_head_misses += 1
+        .None
+    })
+}
+
+/// Buffers a newly uploaded CAS blob into the local staging directory (deduplicating against
+/// already-indexed or already-staged blobs).
+pub fn Engine.put_cas(e: Engine, kind: str, digest: str, data: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let key: str = cas_key(kind, digest)
+    let work_dir_opt: Option<str> = std.sync.Shared.with_mutex(e.inner, { mut s =>
+        if !s.config.writable || s.snap.cas_blobs.contains(key) || s.staged_cas.contains(key) {
+            s.telemetry.cas_put_skipped += 1
+            return .None
+        }
+        .Some(s.config.work_dir.clone())
+    })
+    let .Some(work_dir) = work_dir_opt else { return () }
+    let dst: str = staging_path(work_dir, kind, digest)
+    std.sys.Fs.write_atomic(dst, data)?
+    let now_ns: u64 = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(e.inner, { mut s =>
+        if !s.staged_cas.contains(key) && !s.snap.cas_blobs.contains(key) {
+            let seq: u64 = s.next_arrival_seq
+            s.next_arrival_seq += 1
+            s.staged_cas.insert(key, StagedEntry {
+                kind: kind.clone(),
+                digest: digest.clone(),
+                size: data.len(),
+                arrival_seq: seq,
+            })
+            s.telemetry.cas_puts += 1
+            s.telemetry.cas_put_bytes += data.len()
+            s.index_dirty = true
+            s.last_write_ns = now_ns
+        }
+    })
+}
+
+/// Resolves and caches the signed Azure download URL for `pack_id` (at most 1 Twirp call per packfile).
+priv fn resolve_pack_url(e: Engine, pack_id: str) -> PackUrlResult needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let step: PackUrlStep = std.sync.Shared.with_mutex(e.inner, { mut s =>
+            if s.pack_urls.get_view(pack_id) is .Some(u) {
+                return PackUrlStep.Ready { url: u.to_owned() }
+            }
+            if s.in_flight_packs.contains(pack_id) {
+                return PackUrlStep.WaitInFlight
+            }
+            let _ = s.in_flight_packs.insert(pack_id.clone())
+            PackUrlStep.Lookup {
+                pack_key: pack_cache_key(s.config.gha.key_prefix, pack_id),
+                gha: s.config.gha.clone(),
+            }
+        })
+        match move step {
+            PackUrlStep.Ready { url } => return PackUrlResult.Found { url },
+            PackUrlStep.WaitInFlight => {
+                std.time.sleep(std.time.millis(5))
+            },
+            PackUrlStep.Lookup { pack_key, gha } => {
+                let stats: TwirpStats = TwirpStats {}
+                let empty_restore: Vec<str> = []
+                let lookup_res: Result<Option<DownloadLookup>, CacheError> =
+                    try get_download_url(gha, pack_key, empty_restore.view_of(), mut stats)
+                let resolved: PackUrlResult = match move lookup_res {
+                    .Ok(.Some(found)) => PackUrlResult.Found { url: found.signed_url },
+                    .Ok(.None) => PackUrlResult.Missing,
+                    .Err(ce) => {
+                        std.sys.Stdio.eprintln("packcache: pack URL lookup failed for ${pack_id}: ${std.text.show(ce)}")
+                        PackUrlResult.Error
+                    },
+                }
+                std.sync.Shared.with_mutex(e.inner, { mut s =>
+                    let _ = s.in_flight_packs.remove(pack_id)
+                    apply_twirp_stats(mut s.telemetry, stats)
+                    if resolved is PackUrlResult.Found { url: u } {
+                        s.pack_urls.insert(pack_id.clone(), u.clone())
+                    }
+                })
+                return resolved
+            },
+        }
+    }
+}
+
+/// Evicts a missing packfile from the index snapshot (self-healing on 404/eviction).
+priv fn evict_missing_pack(e: Engine, pack_id: str) {
+    std.sync.Shared.with_mutex(e.inner, { mut s =>
+        let _ = s.pack_urls.remove(pack_id)
+        if s.snap.packs.contains(pack_id) {
+            let _ = s.snap.evict_pack(pack_id)
+            s.telemetry.evicted_packs += 1
+            s.index_dirty = true
+        }
+    })
+}
+
+/// Reads a CAS blob via local read-ahead or singleflight Azure `Range:` chunk fetch.
+/// When `record_client_metrics` is false (compaction / tree inspection), leaves `hit_count`,
+/// `read_seq`, `last_run`, and client-facing read telemetry untouched.
+priv fn read_cas_internal(
+    e: Engine,
+    kind: str,
+    digest: str,
+    record_client_metrics: bool,
+) -> CasReadResult needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let key: str = cas_key(kind, digest)
+    loop {
+        let plan: GetPlan = std.sync.Shared.with_mutex(e.inner, { mut s =>
+            if s.staged_cas.contains(key) {
+                if record_client_metrics {
+                    s.telemetry.cas_staged_hits += 1
+                }
+                return GetPlan.ReadStaged { path: staging_path(s.config.work_dir, kind, digest) }
+            }
+            if s.cached_local_cas.contains(key) {
+                if record_client_metrics {
+                    if s.snap.cas_blobs.remove(key) is .Some(cb) {
+                        let updated: CasRecord = cb
+                        updated.hit_count += 1
+                        updated.last_run = s.snap.run_id
+                        if updated.read_seq == 0 {
+                            updated.read_seq = s.next_read_seq
+                            s.next_read_seq += 1
+                        }
+                        s.snap.cas_blobs.insert(key.clone(), move updated)
+                    }
+                    s.telemetry.cas_readahead_hits += 1
+                }
+                return GetPlan.ReadReadahead { path: cache_path(s.config.work_dir, kind, digest) }
+            }
+            let .Some(cb_view) = s.snap.cas_blobs.get_view(key) else {
+                if record_client_metrics {
+                    s.telemetry.cas_misses += 1
+                }
+                return GetPlan.Miss
+            }
+            let cid: i64 = cb_view.chunk_id
+            let target_in_offset: u64 = cb_view.in_offset
+            let target_length: u64 = cb_view.length
+            let .Some(ch_view) = s.snap.chunks.get_view(cid) else {
+                if record_client_metrics {
+                    s.telemetry.cas_misses += 1
+                }
+                return GetPlan.Miss
+            }
+            let chunk: ChunkRecord = ch_view.to_owned()
+            if s.in_flight_chunks.contains(cid) {
+                return GetPlan.WaitInFlight
+            }
+            let _ = s.in_flight_chunks.insert(cid)
+            let members: Vec<CasRecord> = []
+            if s.snap.chunk_members.get_view(cid) is .Some(mkeys) {
+                for mk in mkeys.view_of() {
+                    if s.snap.cas_blobs.get_view(mk) is .Some(mrec) {
+                        members.push(mrec.to_owned())
+                    }
+                }
+            }
+            let cached_pack_url: Option<str> = match s.pack_urls.get_view(chunk.pack_id) {
+                .Some(u) => .Some(u.to_owned()),
+                .None => .None,
+            }
+            GetPlan.FetchChunk {
+                task: FetchTask { chunk, target_in_offset, target_length, members, cached_pack_url },
+            }
+        })
+        match move plan {
+            GetPlan.ReadStaged { path } => {
+                match (try std.sys.Fs.read(path)) {
+                    .Ok(bytes) => return CasReadResult.Found { bytes: move bytes },
+                    .Err(_) => return CasReadResult.TransientError,
+                }
+            },
+            GetPlan.ReadReadahead { path } => {
+                match (try std.sys.Fs.read(path)) {
+                    .Ok(bytes) => return CasReadResult.Found { bytes: move bytes },
+                    .Err(_) => {
+                        std.sync.Shared.with_mutex(e.inner, { mut s =>
+                            let _ = s.cached_local_cas.remove(key)
+                        })
+                        continue
+                    },
+                }
+            },
+            GetPlan.WaitInFlight => {
+                std.time.sleep(std.time.millis(5))
+            },
+            GetPlan.Miss => return CasReadResult.Missing,
+            GetPlan.FetchChunk { task } => {
+                let cid: i64 = task.chunk.chunk_id
+                let pack_id: str = task.chunk.pack_id.clone()
+                defer {
+                    std.sync.Shared.with_mutex(e.inner, { mut s =>
+                        let _ = s.in_flight_chunks.remove(cid)
+                    })
+                }
+                let pack_url_res: PackUrlResult = match task.cached_pack_url {
+                    .Some(u) => PackUrlResult.Found { url: u },
+                    .None => resolve_pack_url(e, pack_id),
+                }
+                let pack_url: str = match move pack_url_res {
+                    PackUrlResult.Found { url } => url,
+                    PackUrlResult.Missing => {
+                        evict_missing_pack(e, pack_id)
+                        if record_client_metrics {
+                            std.sync.Shared.with_mutex(e.inner, { mut s => s.telemetry.cas_misses += 1 })
+                        }
+                        return CasReadResult.Missing
+                    },
+                    PackUrlResult.Error => {
+                        if record_client_metrics {
+                            std.sync.Shared.with_mutex(e.inner, { mut s => s.telemetry.cas_misses += 1 })
+                        }
+                        return CasReadResult.TransientError
+                    },
+                }
+                let timer: std.time.Timer = std.time.Timer.start()
+                let wire: Vec<u8> = try {
+                    azure_download_range(pack_url, task.chunk.offset, task.chunk.length)?
+                } catch {
+                    CacheError.NotFound => {
+                        evict_missing_pack(e, pack_id)
+                        if record_client_metrics {
+                            std.sync.Shared.with_mutex(e.inner, { mut s => s.telemetry.cas_misses += 1 })
+                        }
+                        return CasReadResult.Missing
+                    },
+                    ce => {
+                        std.sys.Stdio.eprintln("packcache: range download failed for pack ${pack_id}: ${std.text.show(ce)}")
+                        if record_client_metrics {
+                            std.sync.Shared.with_mutex(e.inner, { mut s => s.telemetry.cas_misses += 1 })
+                        }
+                        return CasReadResult.TransientError
+                    },
+                }
+                let elapsed_ms: u64 = timer.elapsed_ms()
+                let wire_len: u64 = wire.len()
+                let decoded: Vec<u8> = try {
+                    decode_chunk_payload(wire.view_of(), task.chunk.codec, task.chunk.uncompressed_len)?
+                } catch {
+                    pe => {
+                        std.sys.Stdio.eprintln("packcache: chunk decode failed for chunk ${cid}: ${std.text.show(pe)}")
+                        evict_missing_pack(e, pack_id)
+                        if record_client_metrics {
+                            std.sync.Shared.with_mutex(e.inner, { mut s => s.telemetry.cas_misses += 1 })
+                        }
+                        return CasReadResult.Missing
+                    },
+                }
+                let work_dir: str = std.sync.Shared.with_mutex(e.inner, { s => s.config.work_dir.clone() })
+                let unpacked_keys: Vec<str> = []
+                for m in task.members {
+                    let end: u64 = m.in_offset + m.length
+                    if end <= decoded.len() {
+                        let mpath: str = cache_path(work_dir, m.kind, m.digest)
+                        if (try std.sys.Fs.write_atomic(mpath, decoded[m.in_offset..end])) is .Ok(_) {
+                            unpacked_keys.push(cas_key(m.kind, m.digest))
+                        }
+                    }
+                }
+                let target_end: u64 = task.target_in_offset + task.target_length
+                if target_end > decoded.len() {
+                    evict_missing_pack(e, pack_id)
+                    if record_client_metrics {
+                        std.sync.Shared.with_mutex(e.inner, { mut s => s.telemetry.cas_misses += 1 })
+                    }
+                    return CasReadResult.Missing
+                }
+                let result_bytes: Vec<u8> = decoded.slice(task.target_in_offset, target_end)
+                std.sync.Shared.with_mutex(e.inner, { mut s =>
+                    for uk in unpacked_keys {
+                        let _ = s.cached_local_cas.insert(uk.clone())
+                    }
+                    if record_client_metrics {
+                        s.telemetry.cas_range_fetches += 1
+                        s.telemetry.cas_range_bytes += wire_len
+                        s.telemetry.cas_range_latencies_ms.push(elapsed_ms)
+                        if s.snap.cas_blobs.remove(key) is .Some(cb) {
+                            let updated: CasRecord = cb
+                            updated.hit_count += 1
+                            updated.last_run = s.snap.run_id
+                            if updated.read_seq == 0 {
+                                updated.read_seq = s.next_read_seq
+                                s.next_read_seq += 1
+                            }
+                            s.snap.cas_blobs.insert(key.clone(), move updated)
+                        }
+                    }
+                })
+                return CasReadResult.Found { bytes: move result_bytes }
+            },
+        }
+    }
+}
+
+/// Serves `GET /cas(.v2)/<hash>` using local read-ahead cache, singleflight Azure `Range:`
+/// chunk fetches, sibling population, access tracking, and self-healing on 404.
+pub fn Engine.get_cas(e: Engine, kind: str, digest: str) -> Option<Vec<u8>> needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match read_cas_internal(e, kind, digest, true) {
+        CasReadResult.Found { bytes } => .Some(move bytes),
+        CasReadResult.Missing | CasReadResult.TransientError => .None,
+    }
+}
+
+/// Reads a staged CAS blob for `Tree`/`Directory` inspection (decompressing `cas.v2` frames when needed).
+priv fn read_logical_blob_for_tree(
+    work_dir: str,
+    staged_cas: Map<str, StagedEntry>,
+    digest: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let k_v2: str = cas_key("cas.v2", digest)
+    if staged_cas.contains(k_v2) {
+        if (try std.sys.Fs.read(staging_path(work_dir, "cas.v2", digest))) is .Ok(raw) {
+            return decode_cas_v2_payload(raw.view_of(), MAX_TREE_DECOMPRESS_BYTES)
+        }
+    }
+    let k_raw: str = cas_key("cas", digest)
+    if staged_cas.contains(k_raw) {
+        if (try std.sys.Fs.read(staging_path(work_dir, "cas", digest))) is .Ok(raw) {
+            return .Some(move raw)
+        }
+    }
+    .None
+}
+
+/// Reads a logical CAS blob (unwrapping `cas.v2` framing when stored under `cas.v2`) without
+/// mutating client-facing hit counts or read telemetry.
+priv fn read_logical_cas_for_compaction(
+    e: Engine,
+    digest: str,
+) -> CasReadResult needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (has_v2, has_raw): (bool, bool) = std.sync.Shared.with_mutex(e.inner, { s =>
+        let kv2: str = cas_key("cas.v2", digest)
+        let kraw: str = cas_key("cas", digest)
+        (
+            s.snap.cas_blobs.contains(kv2) || s.staged_cas.contains(kv2),
+            s.snap.cas_blobs.contains(kraw) || s.staged_cas.contains(kraw),
+        )
+    })
+    if has_v2 {
+        match read_cas_internal(e, "cas.v2", digest, false) {
+            CasReadResult.Found { bytes } => {
+                if decode_cas_v2_payload(bytes.view_of(), MAX_TREE_DECOMPRESS_BYTES) is .Some(logical) {
+                    return CasReadResult.Found { bytes: move logical }
+                }
+                if !has_raw {
+                    return CasReadResult.TransientError
+                }
+            },
+            CasReadResult.TransientError => {
+                if !has_raw {
+                    return CasReadResult.TransientError
+                }
+            },
+            CasReadResult.Missing => (),
+        }
+    }
+    if has_raw {
+        return read_cas_internal(e, "cas", digest, false)
+    }
+    CasReadResult.Missing
+}
+
+/// Parses newly uploaded `ActionResult` protobufs (and any referenced `Tree`/`Directory` blobs)
+/// to map CAS digests to `(cohort, action_id)`.
+priv fn build_digest_cohorts(
+    work_dir: str,
+    snap: IndexSnapshot,
+    new_ac_digests: [str],
+    staged_cas: Map<str, StagedEntry>,
+) -> Map<str, (str, u64)> needs { std.sys.Fs } {
+    let mapping: Map<str, (str, u64)> = Map.new()
+    let action_id: u64 = 1
+    for ac_digest in new_ac_digests {
+        if snap.ac_blobs.get_view(ac_digest) is .Some(ac_rec) {
+            let outputs: ActionOutputs = parse_action_result(ac_rec.data.view_of())
+            for r in outputs.file_refs {
+                if !mapping.contains(r.digest) {
+                    mapping.insert(r.digest.clone(), (r.cohort.clone(), action_id))
+                }
+            }
+            for tr in outputs.tree_refs {
+                if read_logical_blob_for_tree(work_dir, staged_cas, tr.digest) is .Some(tree_bytes) {
+                    if parse_tree_digests(tree_bytes.view_of()) is .Some(child_digests) {
+                        for cd in child_digests {
+                            if !mapping.contains(cd) {
+                                mapping.insert(cd.clone(), (tr.cohort.clone(), action_id))
+                            }
+                        }
+                    }
+                }
+            }
+            for dr in outputs.dir_refs {
+                let pending: Vec<str> = [dr.digest.clone()]
+                let visited: Set<str> = Set.new()
+                let _ = visited.insert(dr.digest.clone())
+                let idx: u64 = 0
+                while idx < pending.len() {
+                    let cur_dir: str = pending[idx].clone()
+                    idx += 1
+                    if read_logical_blob_for_tree(work_dir, staged_cas, cur_dir) is .Some(dir_bytes) {
+                        if parse_directory_digests(dir_bytes.view_of()) is .Some(dd) {
+                            for fd in dd.files {
+                                if !mapping.contains(fd) {
+                                    mapping.insert(fd.clone(), (dr.cohort.clone(), action_id))
+                                }
+                            }
+                            for sd in dd.dirs {
+                                if !mapping.contains(sd) {
+                                    mapping.insert(sd.clone(), (dr.cohort.clone(), action_id))
+                                }
+                                if visited.insert(sd.clone()) {
+                                    pending.push(sd.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        action_id += 1
+    }
+    mapping
+}
+
+/// Collects every CAS digest reachable from surviving `ActionResult`s in `ac_blobs`,
+/// traversing `OutputDirectory` `Tree` and `Directory` blobs so child files survive compaction.
+/// Sets `incomplete = true` if any `ActionResult`, `Tree`, or `Directory` cannot be expanded.
+priv fn collect_live_digests(e: Engine) -> LiveDigestSet needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (live, pending_trees, pending_dirs, visited_dirs, incomplete): (Set<str>, Vec<str>, Vec<str>, Set<str>, bool) =
+        std.sync.Shared.with_mutex(e.inner, { s =>
+            let live_set: Set<str> = Set.new()
+            let trees: Vec<str> = []
+            let seen_trees: Set<str> = Set.new()
+            let dirs: Vec<str> = []
+            let seen_dirs: Set<str> = Set.new()
+            let any_incomplete: bool = false
+            for digest in s.snap.ac_blobs.keys_view() {
+                if s.snap.ac_blobs.get_view(digest) is .Some(rec) {
+                    let outputs: ActionOutputs = parse_action_result(rec.data.view_of())
+                    if !outputs.parse_ok {
+                        any_incomplete = true
+                    }
+                    for r in outputs.file_refs {
+                        let _ = live_set.insert(r.digest.clone())
+                    }
+                    for tr in outputs.tree_refs {
+                        let _ = live_set.insert(tr.digest.clone())
+                        if seen_trees.insert(tr.digest.clone()) {
+                            trees.push(tr.digest.clone())
+                        }
+                    }
+                    for dr in outputs.dir_refs {
+                        let _ = live_set.insert(dr.digest.clone())
+                        if seen_dirs.insert(dr.digest.clone()) {
+                            dirs.push(dr.digest.clone())
+                        }
+                    }
+                }
+            }
+            (move live_set, move trees, move dirs, move seen_dirs, any_incomplete)
+        })
+    for tree_digest in pending_trees {
+        match read_logical_cas_for_compaction(e, tree_digest) {
+            CasReadResult.Found { bytes } => {
+                match parse_tree_digests(bytes.view_of()) {
+                    .Some(child_digests) => {
+                        for cd in child_digests {
+                            let _ = live.insert(cd.clone())
+                        }
+                    },
+                    .None => incomplete = true,
+                }
+            },
+            CasReadResult.Missing | CasReadResult.TransientError => incomplete = true,
+        }
+    }
+    let dir_idx: u64 = 0
+    while dir_idx < pending_dirs.len() {
+        let dir_digest: str = pending_dirs[dir_idx].clone()
+        dir_idx += 1
+        match read_logical_cas_for_compaction(e, dir_digest) {
+            CasReadResult.Found { bytes } => {
+                match parse_directory_digests(bytes.view_of()) {
+                    .Some(dd) => {
+                        for fd in dd.files {
+                            let _ = live.insert(fd.clone())
+                        }
+                        for sd in dd.dirs {
+                            let _ = live.insert(sd.clone())
+                            if visited_dirs.insert(sd.clone()) {
+                                pending_dirs.push(sd.clone())
+                            }
+                        }
+                    },
+                    .None => incomplete = true,
+                }
+            },
+            CasReadResult.Missing | CasReadResult.TransientError => incomplete = true,
+        }
+    }
+    LiveDigestSet { digests: move live, incomplete }
+}
+
+/// Serialized bytes and chunk placement metadata ready to upload as one immutable packfile.
+priv struct BuiltPack {
+    priv pack_id: str
+    priv tier: i64
+    priv bytes: Vec<u8>
+    priv chunks: Vec<BuiltChunk>
+}
+
+priv struct BuiltChunk {
+    priv cohort: str
+    priv tier: i64
+    priv offset: u64
+    priv length: u64
+    priv uncompressed_len: u64
+    priv codec: i64
+    priv blobs: Vec<PlannedBlobRef>
+}
+
+/// Materializes one `PlannedPack` into contiguous bytes by reading blobs via `blob_bytes`.
+priv fn assemble_pack(
+    planned: PlannedPack,
+    blob_bytes: Map<str, Vec<u8>>,
+) -> Option<BuiltPack> {
+    let pack_buf: Vec<u8> = []
+    let built_chunks: Vec<BuiltChunk> = []
+    for ch in planned.chunks {
+        let raw: Vec<u8> = Vec.with_capacity(ch.uncompressed_len)
+        let kept_refs: Vec<PlannedBlobRef> = []
+        let cur_off: u64 = 0
+        for bref in ch.blobs {
+            let key: str = cas_key(bref.kind, bref.digest)
+            if blob_bytes.get_view(key) is .Some(data) {
+                for b in data.view_of() {
+                    raw.push(b)
+                }
+                kept_refs.push(PlannedBlobRef {
+                    kind: bref.kind.clone(),
+                    digest: bref.digest.clone(),
+                    in_offset: cur_off,
+                    length: data.len(),
+                })
+                cur_off += data.len()
+            }
+        }
+        if kept_refs.len() == 0 {
+            continue
+        }
+        let (encoded, codec): (Vec<u8>, i64) = encode_chunk_payload(raw.view_of())
+        let chunk_off: u64 = pack_buf.len()
+        let chunk_len: u64 = encoded.len()
+        for b in encoded {
+            pack_buf.push(b)
+        }
+        built_chunks.push(BuiltChunk {
+            cohort: ch.cohort.clone(),
+            tier: ch.tier,
+            offset: chunk_off,
+            length: chunk_len,
+            uncompressed_len: cur_off,
+            codec,
+            blobs: move kept_refs,
+        })
+    }
+    if built_chunks.len() == 0 {
+        return .None
+    }
+    let full_hex: str = std.enc.hex_32(std.crypto.sha256(pack_buf.view_of()))
+    let pack_id: str = full_hex[0..16].clone()
+    .Some(BuiltPack {
+        pack_id,
+        tier: planned.tier,
+        bytes: move pack_buf,
+        chunks: move built_chunks,
+    })
+}
+
+/// Registers a newly uploaded `BuiltPack` into `snap`, optionally preserving prior access
+/// metadata (`hit_count`, `last_run`, `read_seq`) during compaction.
+priv fn register_built_pack(
+    bp: BuiltPack,
+    prior_meta: Map<str, (i64, i64, i64)>,
+    remove_staged: bool,
+    mut staged_cas: Map<str, StagedEntry>,
+    mut snap: IndexSnapshot,
+) {
+    let run_id: i64 = snap.run_id
+    let pid: str = bp.pack_id.clone()
+    snap.packs.insert(pid.clone(), PackRecord {
+        pack_id: pid.clone(),
+        size_bytes: bp.bytes.len(),
+        tier: bp.tier,
+        created_run: run_id,
+    })
+    for ch in bp.chunks {
+        let cid: i64 = snap.next_chunk_id
+        snap.next_chunk_id += 1
+        snap.chunks.insert(cid, ChunkRecord {
+            chunk_id: cid,
+            pack_id: pid.clone(),
+            offset: ch.offset,
+            length: ch.length,
+            uncompressed_len: ch.uncompressed_len,
+            codec: ch.codec,
+            cohort: ch.cohort.clone(),
+            tier: ch.tier,
+        })
+        for bref in ch.blobs {
+            let ck: str = cas_key(bref.kind, bref.digest)
+            if remove_staged {
+                let _ = staged_cas.remove(ck)
+            }
+            let (hc, lr, rs): (i64, i64, i64) = match prior_meta.get_view(ck) {
+                .Some(m) => (m.0, m.1, m.2),
+                .None => (0, run_id, 0),
+            }
+            snap.put_cas(CasRecord {
+                kind: bref.kind.clone(),
+                digest: bref.digest.clone(),
+                chunk_id: cid,
+                in_offset: bref.in_offset,
+                length: bref.length,
+                hit_count: hc,
+                last_run: lr,
+                read_seq: rs,
+            })
+        }
+    }
+}
+
+/// Runs small-pack compaction when the number of small packs exceeds `plan.compact_max_small_packs`.
+priv fn run_compaction(e: Engine, gha: GhaCacheConfig, plan_cfg: PlanConfig) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let should_compact: bool = std.sync.Shared.with_mutex(e.inner, { s =>
+        let small_count: u64 = 0
+        for pid in s.snap.packs.keys_view() {
+            if s.snap.packs.get_view(pid) is .Some(p) {
+                if p.size_bytes < plan_cfg.small_pack_threshold_bytes {
+                    small_count += 1
+                }
+            }
+        }
+        small_count > plan_cfg.compact_max_small_packs
+    })
+    if !should_compact {
+        return ()
+    }
+    let live_set: LiveDigestSet = collect_live_digests(e)
+    let (pack_summaries, candidates, prior_meta): (Vec<PackSummary>, Vec<CompactCandidateBlob>, Map<str, (i64, i64, i64)>) =
+        std.sync.Shared.with_mutex(e.inner, { s =>
+            let has_ac: bool = s.snap.ac_blobs.len() > 0
+            let ps: Vec<PackSummary> = []
+            for pid in s.snap.packs.keys_view() {
+                if s.snap.packs.get_view(pid) is .Some(p) {
+                    ps.push(PackSummary { pack_id: p.pack_id.clone(), size_bytes: p.size_bytes, tier: p.tier })
+                }
+            }
+            let cbs: Vec<CompactCandidateBlob> = []
+            let meta: Map<str, (i64, i64, i64)> = Map.new()
+            for ck in s.snap.cas_blobs.keys_view() {
+                if s.snap.cas_blobs.get_view(ck) is .Some(cb) {
+                    meta.insert(ck.clone(), (cb.hit_count, cb.last_run, cb.read_seq))
+                    if s.snap.chunks.get_view(cb.chunk_id) is .Some(ch) {
+                        let is_ref: bool = if !has_ac || live_set.incomplete {
+                            true
+                        } else {
+                            live_set.digests.contains(cb.digest)
+                        }
+                        cbs.push(CompactCandidateBlob {
+                            kind: cb.kind.clone(),
+                            digest: cb.digest.clone(),
+                            pack_id: ch.pack_id.clone(),
+                            size: cb.length,
+                            cohort: ch.cohort.clone(),
+                            hit_count: cb.hit_count,
+                            read_seq: cb.read_seq,
+                            referenced: is_ref,
+                        })
+                    }
+                }
+            }
+            (move ps, move cbs, move meta)
+        })
+    let cplan: CompactionPlan = plan_compaction(pack_summaries.view_of(), candidates.view_of(), plan_cfg)
+    if cplan.source_pack_ids.len() == 0 {
+        return ()
+    }
+    // Materialize surviving blobs via the internal reader so hit_count/read_seq/telemetry stay untouched.
+    let needed: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for p in cplan.hot_packs {
+        for ch in p.chunks {
+            for b in ch.blobs {
+                let ck: str = cas_key(b.kind, b.digest)
+                if seen.insert(ck) {
+                    needed.push((b.kind.clone(), b.digest.clone()))
+                }
+            }
+        }
+    }
+    for p in cplan.cold_packs {
+        for ch in p.chunks {
+            for b in ch.blobs {
+                let ck: str = cas_key(b.kind, b.digest)
+                if seen.insert(ck) {
+                    needed.push((b.kind.clone(), b.digest.clone()))
+                }
+            }
+        }
+    }
+    let blob_bytes: Map<str, Vec<u8>> = Map.new()
+    for item in needed {
+        match read_cas_internal(e, item.0, item.1, false) {
+            CasReadResult.Found { bytes } => {
+                blob_bytes.insert(cas_key(item.0, item.1), move bytes)
+            },
+            CasReadResult.Missing => (),
+            CasReadResult.TransientError => {
+                std.sys.Stdio.eprintln("packcache: compaction aborted due to transient read error for ${item.0}/${item.1}")
+                return ()
+            },
+        }
+    }
+    let built_all: Vec<BuiltPack> = []
+    for p in cplan.hot_packs {
+        if assemble_pack(p, blob_bytes) is .Some(bp) {
+            built_all.push(move bp)
+        }
+    }
+    for p in cplan.cold_packs {
+        if assemble_pack(p, blob_bytes) is .Some(bp) {
+            built_all.push(move bp)
+        }
+    }
+    let stats: TwirpStats = TwirpStats {}
+    let uploaded_packs: Vec<BuiltPack> = []
+    let uploaded_bytes_total: u64 = 0
+    let uploaded_chunks_total: u64 = 0
+    let all_ok: bool = for bp in built_all {
+        let key: str = pack_cache_key(gha.key_prefix, bp.pack_id)
+        match (try upload_cache_entry(gha, key, bp.bytes.view_of(), mut stats)) {
+            .Ok(outcome) => {
+                uploaded_bytes_total += outcome.bytes
+                uploaded_chunks_total += bp.chunks.len()
+                uploaded_packs.push(bp.clone())
+            },
+            .Err(ce) => {
+                std.sys.Stdio.eprintln("packcache: compaction upload failed for ${bp.pack_id}: ${std.text.show(ce)}")
+                break false
+            },
+        }
+    } else {
+        true
+    }
+    std.sync.Shared.with_mutex(e.inner, { mut s =>
+        apply_twirp_stats(mut s.telemetry, stats)
+        if !all_ok {
+            return ()
+        }
+        // Only evict source small packs once every replacement compacted pack uploaded cleanly.
+        for spid in cplan.source_pack_ids {
+            let _ = s.snap.evict_pack(spid)
+            let _ = s.pack_urls.remove(spid)
+        }
+        for bp in uploaded_packs {
+            register_built_pack(bp, prior_meta, false, mut s.staged_cas, mut s.snap)
+        }
+        s.telemetry.compacted_packs_in += cplan.source_pack_ids.len()
+        s.telemetry.compacted_packs_out += uploaded_packs.len()
+        s.telemetry.packs_uploaded += uploaded_packs.len()
+        s.telemetry.packs_uploaded_bytes += uploaded_bytes_total
+        s.telemetry.chunks_uploaded += uploaded_chunks_total
+        s.index_dirty = true
+    })
+}
+
+/// Waits until `bazel-remote`'s local async uploaders stop sending new PUTs (capped at 30s).
+priv fn wait_for_write_quiescence(e: Engine, quiesce_ms: u64) needs { std.sys.Clock } {
+    if quiesce_ms == 0 {
+        return ()
+    }
+    let deadline: u64 = std.sys.Clock.now() + 30_000_000_000u64
+    let quiet_ns: u64 = quiesce_ms * 1_000_000u64
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        let last_write: u64 = std.sync.Shared.with_mutex(e.inner, { s => s.last_write_ns })
+        if last_write == 0 || now >= last_write + quiet_ns || now >= deadline {
+            break
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+priv fn state_cas_histogram(s: EngineState) -> Vec<SizeHistogramBucket> {
+    let sizes: Vec<u64> = Vec.with_capacity(s.snap.cas_blobs.len() + s.staged_cas.len())
+    for k in s.snap.cas_blobs.keys_view() {
+        if s.snap.cas_blobs.get_view(k) is .Some(cb) {
+            sizes.push(cb.length)
+        }
+    }
+    for k in s.staged_cas.keys_view() {
+        if !s.snap.cas_blobs.contains(k) {
+            if s.staged_cas.get_view(k) is .Some(st) {
+                sizes.push(st.size)
+            }
+        }
+    }
+    build_cas_size_histogram(sizes.view_of())
+}
+
+/// Flushes newly staged CAS blobs into locality-grouped packfiles, compacts small packs
+/// when needed, saves & uploads `index.sqlite` (when `writable`), and returns telemetry.
+pub fn Engine.flush(e: Engine) -> TelemetrySummary needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (already_flushed, writable, dirty, quiesce_ms, gha, work_dir, plan_cfg): (bool, bool, bool, u64, GhaCacheConfig, str, PlanConfig) =
+        std.sync.Shared.with_mutex(e.inner, { s =>
+            (
+                s.flushed,
+                s.config.writable,
+                s.index_dirty,
+                s.config.quiesce_ms,
+                s.config.gha.clone(),
+                s.config.work_dir.clone(),
+                s.config.plan,
+            )
+        })
+    if already_flushed {
+        return std.sync.Shared.with_mutex(e.inner, { s =>
+            let hist: Vec<SizeHistogramBucket> = state_cas_histogram(s)
+            s.telemetry.summary(move hist)
+        })
+    }
+    if writable {
+        wait_for_write_quiescence(e, quiesce_ms)
+    }
+    let flush_timer: std.time.Timer = std.time.Timer.start()
+    // Re-check dirty after quiescence wait in case trailing PUTs arrived.
+    let should_upload: bool = std.sync.Shared.with_mutex(e.inner, { s => s.config.writable && s.index_dirty })
+    if should_upload {
+        // 1. Build cohort assignments from newly uploaded REAPI ActionResults + staged blobs.
+        let staged_blobs: Vec<StagedBlob> = std.sync.Shared.with_mutex(e.inner, { s =>
+            let cohorts: Map<str, (str, u64)> = build_digest_cohorts(
+                s.config.work_dir,
+                s.snap,
+                s.new_ac_digests.view_of(),
+                s.staged_cas,
+            )
+            let out: Vec<StagedBlob> = []
+            for key in s.staged_cas.keys_view() {
+                if s.staged_cas.get_view(key) is .Some(st) {
+                    let (cohort, action_id): (str, u64) = match cohorts.get_view(st.digest) {
+                        .Some(info) => (info.0.clone(), info.1),
+                        .None => ("_misc", 0),
+                    }
+                    out.push(StagedBlob {
+                        kind: st.kind.clone(),
+                        digest: st.digest.clone(),
+                        size: st.size,
+                        cohort,
+                        action_id,
+                        arrival_seq: st.arrival_seq,
+                    })
+                }
+            }
+            out
+        })
+        // 2. Plan locality-grouped chunks & packfiles, assemble from staging dir, and upload.
+        if staged_blobs.len() > 0 {
+            let planned_chunks: Vec<PlannedChunk> = plan_chunks(staged_blobs.view_of(), plan_cfg, 0)
+            let planned_packs: Vec<PlannedPack> = plan_packs(move planned_chunks, plan_cfg, 0)
+            let blob_bytes: Map<str, Vec<u8>> = Map.new()
+            for sb in staged_blobs {
+                let p: str = staging_path(work_dir, sb.kind, sb.digest)
+                if (try std.sys.Fs.read(p)) is .Ok(raw) {
+                    blob_bytes.insert(cas_key(sb.kind, sb.digest), move raw)
+                }
+            }
+            let stats: TwirpStats = TwirpStats {}
+            let empty_meta: Map<str, (i64, i64, i64)> = Map.new()
+            let uploaded_packs: Vec<BuiltPack> = []
+            let total_bytes: u64 = 0
+            let total_chunks: u64 = 0
+            for pp in planned_packs {
+                if assemble_pack(pp, blob_bytes) is .Some(bp) {
+                    let key: str = pack_cache_key(gha.key_prefix, bp.pack_id)
+                    match (try upload_cache_entry(gha, key, bp.bytes.view_of(), mut stats)) {
+                        .Ok(outcome) => {
+                            total_bytes += outcome.bytes
+                            total_chunks += bp.chunks.len()
+                            uploaded_packs.push(move bp)
+                        },
+                        .Err(ce) => {
+                            std.sys.Stdio.eprintln("packcache: failed to upload delta pack ${bp.pack_id}: ${std.text.show(ce)}")
+                        },
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex(e.inner, { mut s =>
+                apply_twirp_stats(mut s.telemetry, stats)
+                for bp in uploaded_packs {
+                    register_built_pack(bp, empty_meta, true, mut s.staged_cas, mut s.snap)
+                }
+                s.telemetry.packs_uploaded += uploaded_packs.len()
+                s.telemetry.packs_uploaded_bytes += total_bytes
+                s.telemetry.chunks_uploaded += total_chunks
+            })
+        }
+        // 3. Compact small packs when needed.
+        run_compaction(e, gha, plan_cfg)
+        // 4. Persist SQLite index and upload compressed snapshot.
+        let db_path: str = index_db_path(work_dir)
+        let saved: Result<(i64, u64, Vec<u8>), IndexError> = std.sync.Shared.with_mutex(e.inner, { s =>
+            try {
+                save_index(db_path, s.snap)?
+                let raw: Vec<u8> = try {
+                    std.sys.Fs.read(db_path)?
+                } catch {
+                    ioe => fail IndexError.Io { detail: std.text.show(ioe) },
+                }
+                let raw_len: u64 = raw.len()
+                let compressed: Vec<u8> = compress_index_bytes(raw.view_of())
+                (s.snap.run_id, raw_len, move compressed)
+            }
+        })
+        match move saved {
+            .Ok((run_id, raw_len, compressed)) => {
+                let hash_full: str = std.enc.hex_32(std.crypto.sha256(compressed.view_of()))
+                let hash8: str = hash_full[0..8].clone()
+                let idx_key: str = "${index_restore_prefix(gha.key_prefix)}${run_id}-${hash8}"
+                let idx_stats: TwirpStats = TwirpStats {}
+                let comp_len: u64 = compressed.len()
+                match (try upload_cache_entry(gha, idx_key, compressed.view_of(), mut idx_stats)) {
+                    .Ok(_) => (),
+                    .Err(ce) => std.sys.Stdio.eprintln("packcache: failed to upload index.sqlite: ${std.text.show(ce)}"),
+                }
+                std.sync.Shared.with_mutex(e.inner, { mut s =>
+                    apply_twirp_stats(mut s.telemetry, idx_stats)
+                    s.telemetry.index_raw_bytes = raw_len
+                    s.telemetry.index_compressed_bytes = comp_len
+                })
+            },
+            .Err(ie) => {
+                std.sys.Stdio.eprintln("packcache: failed to save index.sqlite: ${std.text.show(ie)}")
+            },
+        }
+    } else if !dirty {
+        std.sync.Shared.with_mutex(e.inner, { mut s =>
+            if s.telemetry.startup_index_bytes > 0 {
+                s.telemetry.index_raw_bytes = s.telemetry.startup_index_bytes
+            }
+        })
+    }
+    let elapsed_ms: u64 = flush_timer.elapsed_ms()
+    std.sync.Shared.with_mutex(e.inner, { mut s =>
+        s.telemetry.flush_ms = elapsed_ms
+        s.flushed = true
+        let hist: Vec<SizeHistogramBucket> = state_cas_histogram(s)
+        s.telemetry.summary(move hist)
+    })
+}

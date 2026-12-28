@@ -1,0 +1,133 @@
+/// Tests for the action's setup logic: save policy, platforms, tool installs and project wiring.
+namespace packcache
+
+priv fn event(name: str, git_ref: str, default_branch: Option<str>) -> WorkflowEvent {
+    WorkflowEvent { name: name.clone(), git_ref: git_ref.clone(), default_branch: default_branch.clone() }
+}
+
+test "should_save_cache follows the save-cache mode" {
+    let on_main: WorkflowEvent = event("push", "refs/heads/main", .Some("main"))
+    assert should_save_cache("always", event("pull_request", "refs/pull/1/merge", .Some("main")))?
+    assert !should_save_cache("never", on_main)?
+    assert should_save_cache("default-branch", on_main)?
+    assert !should_save_cache("default-branch", event("push", "refs/heads/dev", .Some("main")))?
+    assert !should_save_cache("default-branch", event("pull_request", "refs/heads/main", .Some("main")))?
+    assert !should_save_cache("default-branch", event("push", "refs/heads/main", .None))?
+    assert (try should_save_cache("sometimes", on_main)).is_err()
+}
+
+test "read_default_branch reads the event payload and tolerates a missing one" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/event.json", "{\"repository\":{\"default_branch\":\"trunk\"}}")?
+        assert read_default_branch("/event.json") == .Some("trunk")
+        assert read_default_branch("/missing.json").is_none()
+    }
+}
+
+test "resolve_tool_platform maps supported runners and rejects others" {
+    assert resolve_tool_platform("Linux", "X64")?.buck2 == "x86_64-unknown-linux-gnu"
+    assert resolve_tool_platform("Linux", "ARM64")?.bazel_remote == "linux-arm64"
+    assert resolve_tool_platform("macOS", "ARM64")?.buck2 == "aarch64-apple-darwin"
+    assert (try resolve_tool_platform("Windows", "X64")).is_err()
+}
+
+test "declares_prelude matches only a prelude cell definition" {
+    assert declares_prelude("[cells]\n  prelude = prelude\n")
+    assert declares_prelude("prelude=none")
+    assert !declares_prelude("[cells]\nroot = .\nprelude_extra = x\n# prelude = y\n")
+}
+
+test "render_buckconfig_local sets execution platforms per mode" {
+    let client: str = "[buck2]\ndefault_allow_cache_upload = true\n[buck2_re_client]\naddress = grpc://127.0.0.1:8980\ntls = false\n"
+    assert render_buckconfig_local("keep") == client
+    assert render_buckconfig_local("//platforms:ci") == "[build]\nexecution_platforms = //platforms:ci\n${client}"
+    let auto_cells: str = "[cells]\nbuck2_ci_cache = .buck2-ci-cache\n"
+    assert render_buckconfig_local("auto") == "${auto_cells}[build]\nexecution_platforms = buck2_ci_cache//:default\n${client}"
+}
+
+test "configure_project stages the matching cell, keeps existing settings and is idempotent" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-setup-")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let action: str = std.path.join(tmp.path(), "action")
+        let project: str = std.path.join(tmp.path(), "project")
+        for variant in ["prelude", "minimal"] {
+            std.sys.Fs.make_dir_all("${action}/platform/${variant}")?
+            std.sys.write_text("${action}/platform/${variant}/BUCK", variant)?
+        }
+        std.sys.Fs.make_dir_all("${project}/.git/info")?
+        assert (try std.sys.Fs.exists("${project}/.buckconfig")).ok() == .Some(false)
+        let unconfigured: Option<()> = try configure_project(action, project, "auto")
+        assert unconfigured.is_none()
+        run_command("git", ["init", "-q", project.clone()])?
+        std.sys.write_text("${project}/.buckconfig", "[cells]\nprelude = prelude\n")?
+        std.sys.write_text("${project}/.buckconfig.local", "[user]\nkey = 1\n")?
+        configure_project(action, project, "auto")?
+        configure_project(action, project, "auto")?
+        assert std.sys.Fs.read_text("${project}/.buck2-ci-cache/BUCK")? == "prelude"
+        let overlay: str = std.sys.Fs.read_text("${project}/.buckconfig.local")?
+        assert overlay == "[user]\nkey = 1\n\n${render_buckconfig_local("auto")}"
+        let status: str = run_command("git", ["-C", project.clone(), "status", "--porcelain"])?
+        assert status == "?? .buckconfig\n"
+    }
+}
+
+test "configure_project leaves the helper cell out when platforms are kept" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-keep-")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        std.sys.write_text("${tmp.path()}/.buckconfig", "[cells]\nroot = .\n")?
+        configure_project("/nonexistent", tmp.path(), "keep")?
+        assert !std.sys.Fs.exists("${tmp.path()}/.buck2-ci-cache")?
+        assert std.sys.Fs.read_text("${tmp.path()}/.buckconfig.local")? == render_buckconfig_local("keep")
+    }
+}
+
+test "exclude_from_git keeps an existing last line that has no trailing newline" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-exclude-")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        run_command("git", ["init", "-q", tmp.path().clone()])?
+        let exclude_file: str = "${tmp.path()}/.git/info/exclude"
+        std.sys.Fs.make_dir_all("${tmp.path()}/.git/info")?
+        std.sys.write_text(exclude_file, "*.log\nsecret.txt")?
+        exclude_from_git(tmp.path(), [".buckconfig.local", ".buck2-ci-cache/"])?
+        exclude_from_git(tmp.path(), [".buckconfig.local", ".buck2-ci-cache/"])?
+        assert std.sys.Fs.read_text(exclude_file)? == "*.log\nsecret.txt\n.buckconfig.local\n.buck2-ci-cache/\n"
+    }
+}
+
+test "ensure_tool downloads and decompresses once, then restores from the cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(test_reactor_cfg()), MockGhaMem } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-ensure-")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let payload: Vec<u8> = fill_bytes(100_000, 5u8)
+        let archive: Vec<u8> = std.compress.zstd.compress(payload.view_of())
+        let dest: str = std.path.join(tmp.path(), "buck2")
+        with_mock_gha({ gha =>
+            MockGha.handle_blob_put("origin.zst", "", archive.view_of())
+            let tool: ToolSpec = ToolSpec { name: "buck2", key: "buck2-1", url: "${gha.results_url}/blob/origin.zst" }
+            ensure_tool(gha, tool, tmp.path())?
+            assert std.sys.Fs.read(dest)? == payload
+            assert !std.sys.Fs.exists("${dest}.download")?
+            MockGha.delete_blob("origin.zst")
+            std.sys.Fs.remove(dest)?
+            ensure_tool(gha, tool, tmp.path())?
+            assert std.sys.Fs.read(dest)? == payload
+            let gone: ToolSpec = ToolSpec { name: "other", key: "other-1", url: tool.url }
+            let missing: Option<()> = try ensure_tool(gha, gone, tmp.path())
+            assert missing.is_none()
+        })
+    }
+}
+
+test "wait_until_healthy reports the daemon log on timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(test_reactor_cfg()) } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("packcache-health-")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let log_path: str = std.path.join(tmp.path(), "daemon.log")
+        std.sys.write_text(log_path, "port in use")?
+        let waited: Result<(), SetupError> = try wait_until_healthy("http://127.0.0.1:1/status", log_path, 0)
+        assert waited is .Err(SetupError { message: "No healthy response from http://127.0.0.1:1/status\nport in use" })
+    }
+}
