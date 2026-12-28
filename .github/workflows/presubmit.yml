@@ -1,0 +1,66 @@
+name: Presubmit
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  # End-to-end cache test for repos using Buck2's built-in `prelude` cell.
+  test-prelude-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: buck2/tests/prepare_fixture.sh prelude /tmp/smoke-prelude --git
+      - uses: ./buck2
+        with:
+          cache-key-prefix: setup-ci-buck2-prelude
+          max-cache-gb: '1'
+          working-directory: /tmp/smoke-prelude
+      - run: buck2/tests/verify_cache.sh /tmp/smoke-prelude --run-tests --check-git --expect-platform auto
+  # End-to-end cache test for minimal repos that do not declare a `prelude` cell (also exercises `save-cache: always`).
+  test-minimal-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: buck2/tests/prepare_fixture.sh minimal /tmp/smoke-minimal
+      - uses: ./buck2
+        with:
+          cache-key-prefix: setup-ci-buck2-minimal
+          max-cache-gb: '1'
+          save-cache: always
+          working-directory: /tmp/smoke-minimal
+      - run: buck2/tests/verify_cache.sh /tmp/smoke-minimal --expect-platform auto
+  # Verifies `execution-platforms: keep` preserves the repo's platform config while still caching.
+  test-keep-execution-platforms:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: buck2/tests/prepare_fixture.sh keep_platforms /tmp/smoke-keep --git
+      - uses: ./buck2
+        with:
+          cache-key-prefix: setup-ci-buck2-keep
+          execution-platforms: keep
+          max-cache-gb: '1'
+          working-directory: /tmp/smoke-keep
+      - run: buck2/tests/verify_cache.sh /tmp/smoke-keep --check-git --expect-platform keep
+  # Verifies `execution-platforms: <target>` overrides `[build] execution_platforms` without injecting a helper cell.
+  test-custom-execution-platform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: buck2/tests/prepare_fixture.sh custom_platform /tmp/smoke-custom --git
+      - uses: ./buck2
+        with:
+          cache-key-prefix: setup-ci-buck2-custom
+          execution-platforms: //platforms:ci
+          max-cache-gb: '1'
+          working-directory: /tmp/smoke-custom
+      - run: buck2/tests/verify_cache.sh /tmp/smoke-custom --check-git --expect-platform //platforms:ci
+  # Verifies `enable-cache: 'false'` installs Buck2 cleanly without creating cache files or a daemon.
+  test-no-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./buck2
+        with:
+          enable-cache: 'false'
+      - run: buck2/tests/verify_no_cache.sh

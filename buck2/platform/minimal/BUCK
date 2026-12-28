@@ -1,0 +1,8 @@
+# Copied into `.buck2-ci-cache/` for minimal repos without a `prelude` cell,
+# exposing an unconstrained execution platform with local REAPI caching enabled.
+load(":defs.bzl", "cached_execution_platform")
+
+cached_execution_platform(
+    name = "default",
+    visibility = ["PUBLIC"],
+)
