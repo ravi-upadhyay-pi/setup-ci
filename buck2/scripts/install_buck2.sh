@@ -34,6 +34,11 @@ main() {
     chmod +x "$HOME/.local/bin/buck2"
   fi
   echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+  # Silence 7-second "Waiting on ..." keepalive spam in non-TTY CI logs while keeping
+  # BUILD SUCCEEDED, test summaries, and full action error output.
+  if [ -z "${BUCK_VERBOSE:-}" ]; then
+    echo "BUCK_VERBOSE=success" >> "$GITHUB_ENV"
+  fi
   "$HOME/.local/bin/buck2" --version
 }
 

@@ -49,7 +49,8 @@ check_git_clean
 LOG1=$(mktemp)
 LOG2=$(mktemp)
 trap 'rm -f "$LOG1" "$LOG2"' EXIT
-OUT1=$(buck2 build //:hello --show-output 2>"$LOG1" | awk '{print $2}')
+test "${BUCK_VERBOSE:-}" = "success"
+OUT1=$(buck2 build -v 1 //:hello --show-output 2>"$LOG1" | awk '{print $2}')
 cat "$LOG1"
 grep -q 'Cache hits: 0%' "$LOG1"
 STAMP1=$(cat "$OUT1")
@@ -57,7 +58,7 @@ STAMP1=$(cat "$OUT1")
 
 # Wipe local buck-out and rebuild; 100% cache hit must reproduce the exact same timestamp bytes.
 buck2 clean
-OUT2=$(buck2 build //:hello --show-output 2>"$LOG2" | awk '{print $2}')
+OUT2=$(buck2 build -v 1 //:hello --show-output 2>"$LOG2" | awk '{print $2}')
 cat "$LOG2"
 grep -q 'Cache hits: 100%' "$LOG2"
 STAMP2=$(cat "$OUT2")
