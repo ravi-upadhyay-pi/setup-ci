@@ -1,0 +1,48 @@
+name: Setup Weld
+description: Install Weld and optionally configure graph snapshot caching and a loopback reapi-cache REAPI v2 cache backed by GitHub Actions cache.
+inputs:
+  weld-version:
+    description: Weld release tag in weld-repo to install.
+    required: false
+    default: 'weld-latest'
+  weld-repo:
+    description: GitHub repository hosting Weld release binaries.
+    required: false
+    default: 'ravi-upadhyay-pi/weld'
+  weld-sha256:
+    description: Optional expected SHA-256 hex digest of the downloaded Weld binary.
+    required: false
+    default: ''
+  reapi-cache-version:
+    description: Release tag in reapi-cache-repo to install when REAPI caching is enabled.
+    required: false
+    default: 'reapi-cache-latest'
+  reapi-cache-repo:
+    description: GitHub repository hosting reapi-cache release binaries.
+    required: false
+    default: 'ravi-upadhyay-pi/reapi-cache'
+  enable-cache:
+    description: Enable Weld graph snapshot restore/save and optional reapi-cache REAPI v2 caching.
+    required: false
+    default: 'true'
+  enable-reapi:
+    description: "REAPI cache mode: 'auto' (use reapi-cache when available), 'true' (require it), or 'false' (graph snapshot + local CAS only)."
+    required: false
+    default: 'auto'
+  save-cache:
+    description: "When to write graph snapshots and remote cache entries: 'default-branch' (trusted non-PR default-branch refs only), 'always' (still excludes forks, pull_request_target, and merge_group), or 'never'."
+    required: false
+    default: 'default-branch'
+  cache-key-prefix:
+    description: Prefix for Weld graph snapshot cache keys.
+    required: false
+    default: 'weld-graph'
+  working-directory:
+    description: Repository root containing WELD.
+    required: false
+    default: '.'
+runs:
+  using: 'node24'
+  main: 'main.mjs'
+  post: 'post.mjs'
+  post-if: '!cancelled()'

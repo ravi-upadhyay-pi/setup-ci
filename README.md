@@ -1,52 +1,45 @@
 # setup-ci
 
-Reusable GitHub Actions for Buck2 (and planned Bazel) CI builds with REAPI caching.
+Reusable GitHub Action for [Weld](https://github.com/ravi-upadhyay-pi/weld) CI builds with graph snapshot persistence and optional `reapi-cache` REAPI v2 caching backed by GitHub Actions cache.
 
 ## Actions
 
-### `buck2/`
+### `weld/`
 
-Installs Buck2 (cached via `actions/cache@v4`) and optionally starts a loopback `bazel-remote` REAPI action cache + CAS persisted across CI runs via `actions/cache@v4`.
+Installs the `weld` binary (pure Node 24 stdlib, zero `npm` dependencies), optionally restores and saves Weld graph snapshots via GitHub Actions Cache v2 (`ACTIONS_RESULTS_URL`), and optionally starts a loopback `reapi-cache` REAPI v2 server wired through a runner-local `.weld.local`.
 
-No repository `.buckconfig` changes are required for standard setups: CI caching is wired solely through a runner-local `.buckconfig.local` (and optional `.buck2-ci-cache/` cell), both excluded via `.git/info/exclude` so local developer builds and `git status` stay untouched.
+All CI-generated files (`.weld.local`, `weld-out`, `.weld-ci`) are excluded via `.git/info/exclude` so `git status` stays clean and repository configs stay untouched.
 
 #### Usage
 
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: ravi-upadhyay-pi/setup-ci/buck2@main
+  - uses: ravi-upadhyay-pi/setup-ci/weld@main
+    env:
+      POST_JOB_STATUS: ${{ job.status }}
   - run: |
-      buck2 build //...
-      buck2 test //...
+      weld build //...
+      weld test //...
 ```
 
 #### Inputs
 
 | Input | Default | Description |
 |---|---|---|
-| `buck2-version` | `2026-12-15` | Buck2 release tag to install. |
-| `bazel-remote-version` | `2.6.4` | `bazel-remote` version (without leading `v`). |
-| `cache-key-prefix` | `buck2-re` | Cache key prefix for the REAPI cache directory. |
-| `enable-cache` | `true` | Set to `'false'` to install Buck2 only, without `bazel-remote`. |
-| `save-cache` | `default-branch` | When to upload `/tmp/buck2-re-cache` to GitHub Actions cache: `'default-branch'` (save only on default-branch pushes; restore-only on PRs), `'always'`, or `'never'`. |
-| `execution-platforms` | `auto` | Execution platform mode: `'auto'`, `'keep'`, or a Buck2 target label (e.g. `//platforms:ci`). |
-| `max-cache-gb` | `4` | Max on-disk cache size in GiB for `bazel-remote` LRU eviction. |
-| `working-directory` | `.` | Buck2 project root containing `.buckconfig`. |
-
-#### Execution platform modes
-
-- **`auto`** (default): Stages `.buck2-ci-cache/` (auto-selecting the `prelude` or minimal variant from `.buckconfig`) and points `[build] execution_platforms` at `buck2_ci_cache//:default`.
-- **`keep`**: Starts `bazel-remote` and writes `[buck2] default_allow_cache_upload = true` plus `[buck2_re_client]` without creating `.buck2-ci-cache/` or overriding `[build] execution_platforms`. Use this for multi-platform repos whose own execution platforms set `remote_cache_enabled = True` and `allow_cache_uploads = True`.
-- **`<target>`** (any other non-empty label, e.g. `//platforms:ci`): Same as `keep`, plus sets `[build] execution_platforms = <target>` in `.buckconfig.local` without injecting `.buck2-ci-cache/`.
+| `weld-version` | `weld-latest` | Release tag in `weld-repo` to install. |
+| `weld-repo` | `ravi-upadhyay-pi/weld` | GitHub repository hosting Weld releases. |
+| `weld-sha256` | `''` | Optional expected SHA-256 hex digest of the downloaded `weld` binary. |
+| `reapi-cache-version` | `reapi-cache-latest` | Release tag in `reapi-cache-repo` to install when REAPI caching is enabled. |
+| `reapi-cache-repo` | `ravi-upadhyay-pi/reapi-cache` | GitHub repository hosting `reapi-cache` releases. |
+| `enable-cache` | `true` | Enables Weld graph snapshot restore/save and optional `reapi-cache` REAPI v2 caching. |
+| `enable-reapi` | `auto` | `'auto'` starts `reapi-cache` when the release asset and `ACTIONS_RESULTS_URL` are available; `'true'` requires it; `'false'` uses graph snapshot + local CAS only. |
+| `save-cache` | `default-branch` | `'default-branch'` writes only on trusted default-branch events (`push`, `schedule`, `workflow_dispatch`); `'always'` allows same-repo branch/PR writes while still blocking forks, `pull_request_target`, and `merge_group`; `'never'` disables writes. |
+| `cache-key-prefix` | `weld-graph` | Prefix for Weld graph snapshot cache keys. |
+| `working-directory` | `.` | Repository root containing `WELD`. |
 
 #### Notes
 
-- Run `actions/checkout` before this action so `.buckconfig` is present.
-- With the default `save-cache: default-branch`, PR runs restore from the default branch's cache without uploading duplicate per-PR copies. Make sure a workflow runs on `push: branches: [main]` (or postsubmit) so the default branch populates the shared cache.
-- If a later step also writes to `.buckconfig.local`, append (`>> .buckconfig.local`) instead of overwriting (`>`).
-- Supports both repos using `prelude` (`prelude//platforms:default`) and minimal Buck2 repos without `prelude`.
-
-### `bazel/` (planned)
-
-Reusable Bazel CI setup sharing the same REAPI caching conventions is planned in a follow-up PR.
+- Run `actions/checkout` before this action so Git metadata and `WELD` are available.
+- Set `POST_JOB_STATUS: ${{ job.status }}` on the action step to enable graph snapshot uploads; the `post` step fails closed when `POST_JOB_STATUS` is unset or not `'success'` so failed jobs never publish graph snapshots, while still flushing and stopping `reapi-cache` on non-cancelled runs.
+- Stale, missing, or incompatible graph snapshots never fail CI; the action logs a notice and continues with a cold build.

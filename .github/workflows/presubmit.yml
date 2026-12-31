@@ -3,64 +3,148 @@ on:
   pull_request:
   push:
     branches: [main]
+permissions:
+  contents: read
 jobs:
-  # End-to-end cache test for repos using Buck2's built-in `prelude` cell.
-  test-prelude-cache:
+  unit-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: buck2/tests/prepare_fixture.sh prelude /tmp/smoke-prelude --git
-      - uses: ./buck2
+      - uses: actions/setup-node@v4
         with:
-          cache-key-prefix: setup-ci-buck2-prelude
-          max-cache-gb: '1'
-          working-directory: /tmp/smoke-prelude
-      - run: buck2/tests/verify_cache.sh /tmp/smoke-prelude --run-tests --check-git --expect-platform auto
-  # End-to-end cache test for minimal repos that do not declare a `prelude` cell (also exercises `save-cache: always`).
-  test-minimal-cache:
+          node-version: '24'
+      - name: Run Weld action unit tests
+        run: node --test weld/tests/*.test.mjs
+  weld-cache-and-snapshot:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: buck2/tests/prepare_fixture.sh minimal /tmp/smoke-minimal
-      - uses: ./buck2
+      - name: Prepare Weld fixture repository
+        run: |
+          mkdir -p /tmp/smoke-weld-a
+          git -C /tmp/smoke-weld-a init -b main
+          git -C /tmp/smoke-weld-a config user.name "CI Test"
+          git -C /tmp/smoke-weld-a config user.email "ci@example.com"
+          cat <<'EOF' > /tmp/smoke-weld-a/WELD
+          repo(name = "smoke")
+          EOF
+          cat <<'EOF' > /tmp/smoke-weld-a/words.txt
+          cherry
+          apple
+          banana
+          apple
+          EOF
+          cat <<'EOF' > /tmp/smoke-weld-a/expected.txt
+          apple
+          banana
+          cherry
+          EOF
+          cat <<'EOF' > /tmp/smoke-weld-a/BUILD
+          genrule(
+              name = "sorted",
+              srcs = ["words.txt"],
+              outs = ["sorted.txt"],
+              cmd = ["/usr/bin/sort", "-u", "-o", "$(OUT sorted.txt)", "$(SRCS)"],
+              env = {"LC_ALL": "C"},
+          )
+
+          test_rule(
+              name = "check",
+              tool = "/usr/bin/cmp",
+              args = ["$(location :sorted)", "$(location expected.txt)"],
+              srcs = ["expected.txt"],
+              deps = [":sorted"],
+          )
+          EOF
+          git -C /tmp/smoke-weld-a add .
+          git -C /tmp/smoke-weld-a commit -m "Initial smoke fixture"
+      - uses: ./weld
+        env:
+          POST_JOB_STATUS: ${{ job.status }}
         with:
-          cache-key-prefix: setup-ci-buck2-minimal
-          max-cache-gb: '1'
-          save-cache: always
-          working-directory: /tmp/smoke-minimal
-      - run: buck2/tests/verify_cache.sh /tmp/smoke-minimal --expect-platform auto
-  # Verifies `execution-platforms: keep` preserves the repo's platform config while still caching.
-  test-keep-execution-platforms:
+          cache-key-prefix: setup-ci-weld-smoke
+          enable-reapi: 'auto'
+          save-cache: default-branch
+          working-directory: /tmp/smoke-weld-a
+      - name: Verify build, incremental no-op, snapshot transfer, git delta, invalidation, and clean git status
+        run: |
+          weld build --repo /tmp/smoke-weld-a --json //:sorted > /tmp/first-build.json
+          weld test --repo /tmp/smoke-weld-a --json //:check > /tmp/first-test.json
+          weld build --repo /tmp/smoke-weld-a --json //:sorted > /tmp/noop-build.json
+          weld test --repo /tmp/smoke-weld-a --json //:check > /tmp/noop-test.json
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const firstBuild = JSON.parse(readFileSync("/tmp/first-build.json", "utf8"));
+            assert.equal(firstBuild.ok, true);
+            assert.ok(firstBuild.stats.actions_executed <= 1);
+            const sortedPath = firstBuild.materialized[0].path;
+            assert.equal(readFileSync(sortedPath, "utf8"), readFileSync("/tmp/smoke-weld-a/expected.txt", "utf8"));
+            const firstTest = JSON.parse(readFileSync("/tmp/first-test.json", "utf8"));
+            assert.equal(firstTest.ok, true);
+            assert.equal(firstTest.test_reports[0].passed, true);
+            const noopBuild = JSON.parse(readFileSync("/tmp/noop-build.json", "utf8"));
+            assert.equal(noopBuild.stats.actions_executed, 0);
+            assert.equal(noopBuild.stats.starlark_build_evals, 0);
+            const noopTest = JSON.parse(readFileSync("/tmp/noop-test.json", "utf8"));
+            assert.equal(noopTest.stats.actions_executed, 0);
+            assert.equal(noopTest.stats.starlark_build_evals, 0);
+            assert.equal(noopTest.test_reports[0].cases[0].cached, true);
+          '
+          test -f /tmp/smoke-weld-a/weld-out/graph.db
+          weld state --repo /tmp/smoke-weld-a save /tmp/weld-baseline.sqlite.gz
+          git clone /tmp/smoke-weld-a /tmp/smoke-weld-b
+          git -C /tmp/smoke-weld-b config user.name "CI Test"
+          git -C /tmp/smoke-weld-b config user.email "ci@example.com"
+          weld state --repo /tmp/smoke-weld-b restore /tmp/weld-baseline.sqlite.gz
+          weld test --repo /tmp/smoke-weld-b --json //:check > /tmp/restored-test.json
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const restored = JSON.parse(readFileSync("/tmp/restored-test.json", "utf8"));
+            assert.equal(restored.stats.actions_executed, 0);
+            assert.equal(restored.test_reports[0].cases[0].cached, true);
+          '
+          echo "unrelated" > /tmp/smoke-weld-b/README.md
+          git -C /tmp/smoke-weld-b add README.md
+          git -C /tmp/smoke-weld-b commit -m "Unrelated change"
+          weld test --repo /tmp/smoke-weld-b --json //:check > /tmp/delta-test.json
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const delta = JSON.parse(readFileSync("/tmp/delta-test.json", "utf8"));
+            assert.equal(delta.stats.baseline_mode, "git_delta");
+            assert.equal(delta.stats.actions_executed, 0);
+            assert.equal(delta.test_reports[0].cases[0].cached, true);
+          '
+          printf "date\n" >> /tmp/smoke-weld-b/words.txt
+          printf "date\n" >> /tmp/smoke-weld-b/expected.txt
+          git -C /tmp/smoke-weld-b add words.txt expected.txt
+          git -C /tmp/smoke-weld-b commit -m "Add input word"
+          weld test --repo /tmp/smoke-weld-b --json //:check > /tmp/invalidated-test.json
+          weld test --repo /tmp/smoke-weld-b --json //:check > /tmp/post-invalidation-noop.json
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const invalidated = JSON.parse(readFileSync("/tmp/invalidated-test.json", "utf8"));
+            assert.equal(invalidated.ok, true);
+            assert.equal(invalidated.stats.actions_executed, 1);
+            assert.equal(invalidated.test_reports[0].cases[0].cached, false);
+            const postNoop = JSON.parse(readFileSync("/tmp/post-invalidation-noop.json", "utf8"));
+            assert.equal(postNoop.stats.actions_executed, 0);
+            assert.equal(postNoop.test_reports[0].cases[0].cached, true);
+          '
+          test -z "$(git -C /tmp/smoke-weld-a status --porcelain)"
+  weld-no-cache:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: buck2/tests/prepare_fixture.sh keep_platforms /tmp/smoke-keep --git
-      - uses: ./buck2
-        with:
-          cache-key-prefix: setup-ci-buck2-keep
-          execution-platforms: keep
-          max-cache-gb: '1'
-          working-directory: /tmp/smoke-keep
-      - run: buck2/tests/verify_cache.sh /tmp/smoke-keep --check-git --expect-platform keep
-  # Verifies `execution-platforms: <target>` overrides `[build] execution_platforms` without injecting a helper cell.
-  test-custom-execution-platform:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: buck2/tests/prepare_fixture.sh custom_platform /tmp/smoke-custom --git
-      - uses: ./buck2
-        with:
-          cache-key-prefix: setup-ci-buck2-custom
-          execution-platforms: //platforms:ci
-          max-cache-gb: '1'
-          working-directory: /tmp/smoke-custom
-      - run: buck2/tests/verify_cache.sh /tmp/smoke-custom --check-git --expect-platform //platforms:ci
-  # Verifies `enable-cache: 'false'` installs Buck2 cleanly without creating cache files or a daemon.
-  test-no-cache:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./buck2
+      - uses: ./weld
         with:
           enable-cache: 'false'
-      - run: buck2/tests/verify_no_cache.sh
+      - name: Verify Weld installed without cache configuration
+        run: |
+          weld --version
+          test ! -e .weld.local
+          test ! -e .weld-ci
+          test -z "$(git status --porcelain)"
