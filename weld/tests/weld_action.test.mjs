@@ -1126,7 +1126,7 @@ function initGitRepo() {
 
 function writeFakeBinary(dir, name, source) {
   const filePath = join(dir, name);
-  writeFileSync(filePath, `#!/usr/bin/env node\n${source}`, 'utf8');
+  writeFileSync(filePath, `#!${process.execPath}\n${source}`, 'utf8');
   chmodSync(filePath, 0o755);
   return filePath;
 }
