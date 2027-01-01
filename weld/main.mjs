@@ -77,7 +77,7 @@ export async function runMain(env = process.env) {
     throw new Error(`working-directory does not exist: ${config.workDir}`);
   }
   if (!hasRepoMarker(config.workDir)) {
-    logWarning(`No WELD found in '${config.workDir}'; check working-directory if this is unintended.`);
+    logWarning(`No BUILD found in '${config.workDir}'; check working-directory if this is unintended.`);
   }
   const canWrite = shouldSaveCache(config.saveMode, env);
   const ciDir = join(config.workDir, '.weld-ci');
@@ -123,7 +123,7 @@ export async function runMain(env = process.env) {
 function readConfig(env) {
   const workingDirectory = getActionInput('working-directory', '.', env);
   return {
-    weldVersion: getActionInput('weld-version', 'weld-latest', env),
+    weldVersion: getActionInput('weld-version', 'v0.3.0', env),
     weldRepo: getActionInput('weld-repo', 'ravi-upadhyay-pi/weld', env),
     weldSha256: getActionInput('weld-sha256', '', env),
     reapiCacheVersion: getActionInput('reapi-cache-version', 'reapi-cache-latest', env),
@@ -138,7 +138,7 @@ function readConfig(env) {
 }
 
 function hasRepoMarker(workDir) {
-  return existsSync(join(workDir, 'WELD'));
+  return existsSync(join(workDir, 'BUILD'));
 }
 
 async function ensureBinaryInstalled({
@@ -198,7 +198,7 @@ async function tryRestoreGraphSnapshot({ weldPath, workDir, ciDir, snapshotKey, 
     return;
   }
   mkdirSync(ciDir, { recursive: true });
-  const tempPath = join(ciDir, 'restore-snapshot.sqlite.gz');
+  const tempPath = join(ciDir, 'restore.snapshot');
   try {
     const restored = await restoreCacheBlob({
       key: snapshotKey,

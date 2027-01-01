@@ -22,6 +22,7 @@ import {
   DEFAULT_EXCLUDES,
   appendEnv,
   buildGraphCacheKey,
+  computeCacheVersion,
   buildGraphRestorePrefix,
   downloadToFile,
   ensureGitExcluded,
@@ -62,7 +63,6 @@ test('resolvePlatformAsset_supportedPlatforms_returnsExpectedNames', () => {
     ['linux', 'x64', 'weld-linux-x86_64'],
     ['linux', 'arm64', 'weld-linux-aarch64'],
     ['darwin', 'arm64', 'weld-macos-aarch64'],
-    ['darwin', 'x64', 'weld-macos-x86_64'],
     ['win32', 'x64', 'weld-windows-x86_64.exe'],
   ];
 
@@ -300,15 +300,15 @@ test('shouldSaveCache_invalidMode_throwsError', () => {
   assert.throws(invoke, /save-cache must be 'default-branch', 'always', or 'never'/);
 });
 
-test('renderLocalConfig_grpcAddressWithUpload_rendersValidStarlark', () => {
+test('renderLocalConfig_grpcAddressWithUpload_rendersValidWeldlang', () => {
   // Arrange: cleartext loopback REAPI endpoint with uploads enabled.
   const input = { remoteCacheAddress: 'grpc://127.0.0.1:43210', upload: true };
 
   // Act: render `.weld.local`.
   const config = renderLocalConfig(input);
 
-  // Assert: matches Weld's `cache(...)` Starlark schema with tls disabled.
-  assert.equal(config, 'cache(address = "grpc://127.0.0.1:43210", upload = True, tls = False)\n');
+  // Assert: matches Weld's `cache(...)` Weldlang schema with tls disabled.
+  assert.equal(config, 'cache(endpoint: "grpc://127.0.0.1:43210", upload: true, tls: false)\n');
 });
 
 test('renderLocalConfig_tlsAddressReadOnly_enablesTlsAndDisablesUpload', () => {
@@ -319,13 +319,13 @@ test('renderLocalConfig_tlsAddressReadOnly_enablesTlsAndDisablesUpload', () => {
   const config = renderLocalConfig(input);
 
   // Assert: enables tls and keeps upload False.
-  assert.equal(config, 'cache(address = "grpcs://cache.example.com:443", upload = False, tls = True)\n');
+  assert.equal(config, 'cache(endpoint: "grpcs://cache.example.com:443", upload: false, tls: true)\n');
 });
 
 test('ensureGitExcluded_repeatedCalls_staysIdempotentAndKeepsGitClean', () => {
   // Arrange: initialized Git repo containing CI-owned paths.
   const repoDir = initGitRepo();
-  writeFileSync(join(repoDir, '.weld.local'), 'cache(address = "grpc://127.0.0.1:8980", upload = True, tls = False)\n', 'utf8');
+  writeFileSync(join(repoDir, '.weld.local'), 'cache(endpoint: "grpc://127.0.0.1:8980", upload: true, tls: false)\n', 'utf8');
   writeFileSync(join(repoDir, 'weld-out'), 'placeholder', 'utf8');
   writeFileSync(join(repoDir, '.weld-ci'), 'placeholder', 'utf8');
 
@@ -486,7 +486,7 @@ test('downloadToFile_signedUrlFailure_redactsSasQueryFromError', async () => {
     res.writeHead(403);
     res.end('forbidden');
   });
-  const destPath = join(createTempDir(), 'snapshot.sqlite.gz');
+  const destPath = join(createTempDir(), 'graph.snapshot');
 
   // Act: attempt to download using a signed URL with secret query params.
   const promise = downloadToFile(`${url}/blob/1?se=2026&sig=top-secret-sas`, destPath, {
@@ -565,9 +565,9 @@ test('cacheV2_saveAndRestore_roundTripsBlobWithoutLeakingAuthHeader', async () =
     res.end();
   });
   const dir = createTempDir();
-  const sourceFile = join(dir, 'snapshot.sqlite.gz');
-  const restoredFile = join(dir, 'restored.sqlite.gz');
-  const missingFile = join(dir, 'missing.sqlite.gz');
+  const sourceFile = join(dir, 'graph.snapshot');
+  const restoredFile = join(dir, 'restored.snapshot');
+  const missingFile = join(dir, 'missing.snapshot');
   const content = Buffer.from('gzipped-sqlite-snapshot-data');
   writeFileSync(sourceFile, content);
   const env = { ACTIONS_RESULTS_URL: baseUrl, ACTIONS_RUNTIME_TOKEN: 'secret-token' };
@@ -724,7 +724,7 @@ test('cacheV2_largePayloadExceedingSinglePutLimit_uploadsBlocksAndCommitsBlockLi
   });
   const dir = createTempDir();
   const payload = Buffer.from('0123456789A');
-  const filePath = join(dir, 'large.sqlite.gz');
+  const filePath = join(dir, 'large.snapshot');
   writeFileSync(filePath, payload);
   const env = { ACTIONS_RESULTS_URL: baseUrl, ACTIONS_RUNTIME_TOKEN: 'runtime-secret' };
 
@@ -794,9 +794,9 @@ test('cacheV2_createEntryRejectedAndUploadFailure_throwsRedactedErrors', async (
 test('runMain_defaultBranchPush_restoresSnapshotStartsWritableReapiCacheAndWritesConfig', async () => {
   // Arrange: fake weld + fake reapi-cache pre-installed under isolated HOME, clean Git repo, mock Cache v2 server.
   const repoDir = initGitRepo();
-  writeFileSync(join(repoDir, 'WELD'), 'repo(name = "demo")\n', 'utf8');
-  execFileSync('git', ['-C', repoDir, 'add', 'WELD'], { stdio: 'ignore' });
-  execFileSync('git', ['-C', repoDir, 'commit', '-m', 'Add WELD'], { stdio: 'ignore' });
+  writeFileSync(join(repoDir, 'BUILD'), 'repo("demo")\n', 'utf8');
+  execFileSync('git', ['-C', repoDir, 'add', 'BUILD'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', repoDir, 'commit', '-m', 'Add BUILD'], { stdio: 'ignore' });
   const fakeHome = createTempDir();
   const binDir = join(fakeHome, '.local', 'bin');
   mkdirSync(binDir, { recursive: true });
@@ -817,7 +817,7 @@ if (process.argv.includes('restore')) {
 }
 `,
   );
-  writeFileSync(join(binDir, '.weld-version'), 'weld-latest\n', 'utf8');
+  writeFileSync(join(binDir, '.weld-version'), 'v0.3.0\n', 'utf8');
   writeFakeBinary(
     binDir,
     'reapi-cache',
@@ -903,7 +903,7 @@ if (args[0] === 'serve') {
   assert.ok(pcArgs.includes('--writable'));
   assert.equal(
     localConfig,
-    `cache(address = "grpc://127.0.0.1:${stateMap.WELD_REAPI_CACHE_PORT}", upload = True, tls = False)\n`,
+    `cache(endpoint: "grpc://127.0.0.1:${stateMap.WELD_REAPI_CACHE_PORT}", upload: true, tls: false)\n`,
   );
   assert.deepEqual(JSON.parse(readFileSync(pcFlushPath, 'utf8')), ['flush', '--port', stateMap.WELD_REAPI_CACHE_PORT]);
   assert.equal(isProcessAlive(pcPid), false);
@@ -912,13 +912,13 @@ if (args[0] === 'serve') {
 test('runMain_pullRequestEvent_startsReadOnlyReapiCacheWithoutWritableFlag', async () => {
   // Arrange: pre-installed fake binaries and a pull_request event environment.
   const repoDir = initGitRepo();
-  writeFileSync(join(repoDir, 'WELD'), 'repo(name = "demo")\n', 'utf8');
+  writeFileSync(join(repoDir, 'BUILD'), 'repo("demo")\n', 'utf8');
   const fakeHome = createTempDir();
   const binDir = join(fakeHome, '.local', 'bin');
   mkdirSync(binDir, { recursive: true });
   const pcArgsPath = join(fakeHome, 'pc-args.json');
   writeFakeBinary(binDir, 'weld', '');
-  writeFileSync(join(binDir, '.weld-version'), 'weld-latest\n', 'utf8');
+  writeFileSync(join(binDir, '.weld-version'), 'v0.3.0\n', 'utf8');
   writeFakeBinary(
     binDir,
     'reapi-cache',
@@ -961,23 +961,23 @@ if (args[0] === 'serve') {
   const pcArgs = JSON.parse(readFileSync(pcArgsPath, 'utf8'));
   const localConfig = readFileSync(join(repoDir, '.weld.local'), 'utf8');
 
-  // Assert: reapi-cache omitted --writable, config set upload = False, and state recorded read-only.
+  // Assert: reapi-cache omitted --writable, config set upload: false, and state recorded read-only.
   assert.equal(stateMap.WELD_CAN_WRITE, 'false');
   assert.equal(pcArgs.includes('--writable'), false);
   assert.equal(pcArgs[pcArgs.indexOf('--pack-validation') + 1], 'lazy');
-  assert.match(localConfig, /upload = False/);
+  assert.match(localConfig, /upload: false/);
 });
 
 test('runMain_eagerPackValidation_passesEagerFlagToReapiCache', async () => {
   // Arrange: pre-installed fake binaries with reapi-pack-validation set to eager.
   const repoDir = initGitRepo();
-  writeFileSync(join(repoDir, 'WELD'), 'repo(name = "demo")\n', 'utf8');
+  writeFileSync(join(repoDir, 'BUILD'), 'repo("demo")\n', 'utf8');
   const fakeHome = createTempDir();
   const binDir = join(fakeHome, '.local', 'bin');
   mkdirSync(binDir, { recursive: true });
   const pcArgsPath = join(fakeHome, 'pc-args.json');
   writeFakeBinary(binDir, 'weld', '');
-  writeFileSync(join(binDir, '.weld-version'), 'weld-latest\n', 'utf8');
+  writeFileSync(join(binDir, '.weld-version'), 'v0.3.0\n', 'utf8');
   writeFakeBinary(
     binDir,
     'reapi-cache',
@@ -1027,7 +1027,7 @@ if (args[0] === 'serve') {
 test('runMain_windowsAutoReapiMode_restoresSnapshotAndSkipsMissingReapiCache', async () => {
   // Arrange: simulate win32/x64 host with weld.exe installed, mock Cache v2 server, and auto REAPI mode.
   const repoDir = initGitRepo();
-  writeFileSync(join(repoDir, 'WELD'), 'repo(name = "demo")\n', 'utf8');
+  writeFileSync(join(repoDir, 'BUILD'), 'repo("demo")\n', 'utf8');
   const fakeHome = createTempDir();
   const binDir = join(fakeHome, '.local', 'bin');
   mkdirSync(binDir, { recursive: true });
@@ -1046,7 +1046,7 @@ if (process.argv.includes('restore')) {
 }
 `,
   );
-  writeFileSync(join(binDir, '.weld-version'), 'weld-latest\n', 'utf8');
+  writeFileSync(join(binDir, '.weld-version'), 'v0.3.0\n', 'utf8');
   const { url: baseUrl } = await startServer(async (req, res) => {
     await readRequestBuffer(req);
     if (req.url.endsWith('/GetCacheEntryDownloadURL')) {
@@ -1148,7 +1148,7 @@ writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join(' '));
     STATE_WELD_WORKDIR: repoDir,
     STATE_WELD_CAN_WRITE: 'true',
     STATE_WELD_SNAPSHOT_KEY: 'weld-graph-key',
-    STATE_WELD_VERSION: 'weld-latest',
+    STATE_WELD_VERSION: 'v0.3.0',
     STATE_WELD_CI_DIR: join(repoDir, '.weld-ci'),
     POST_JOB_STATUS: 'success',
     ACTIONS_RESULTS_URL: 'http://127.0.0.1:1',
@@ -1182,7 +1182,7 @@ writeFileSync(${JSON.stringify(markerPath)}, 'called');
     STATE_WELD_WORKDIR: repoDir,
     STATE_WELD_CAN_WRITE: 'true',
     STATE_WELD_SNAPSHOT_KEY: 'weld-graph-key',
-    STATE_WELD_VERSION: 'weld-latest',
+    STATE_WELD_VERSION: 'v0.3.0',
     STATE_WELD_CI_DIR: join(repoDir, '.weld-ci'),
     ACTIONS_RESULTS_URL: 'http://127.0.0.1:1',
     ACTIONS_RUNTIME_TOKEN: 'token',
@@ -1225,7 +1225,7 @@ writeFileSync(${JSON.stringify(flushMarker)}, process.argv.slice(2).join(' '));
     STATE_WELD_WORKDIR: repoDir,
     STATE_WELD_CAN_WRITE: 'true',
     STATE_WELD_SNAPSHOT_KEY: 'weld-graph-key',
-    STATE_WELD_VERSION: 'weld-latest',
+    STATE_WELD_VERSION: 'v0.3.0',
     STATE_WELD_CI_DIR: join(repoDir, '.weld-ci'),
     STATE_WELD_REAPI_CACHE_BIN: pcBin,
     STATE_WELD_REAPI_CACHE_PID: String(daemon.pid),
@@ -1291,7 +1291,7 @@ if (args[0] === '--repo' && args[2] === 'state' && args[3] === 'save') {
     STATE_WELD_WORKDIR: repoDir,
     STATE_WELD_CAN_WRITE: 'true',
     STATE_WELD_SNAPSHOT_KEY: 'weld-graph-clean-key',
-    STATE_WELD_VERSION: 'weld-latest',
+    STATE_WELD_VERSION: 'v0.3.0',
     STATE_WELD_CI_DIR: ciDir,
     POST_JOB_STATUS: 'success',
     ACTIONS_RESULTS_URL: baseUrl,
@@ -1304,7 +1304,7 @@ if (args[0] === '--repo' && args[2] === 'state' && args[3] === 'save') {
   // Assert: snapshot uploaded with string size_bytes and temporary file removed.
   assert.equal(uploadedBytes, 'saved-graph-bytes');
   assert.equal(finalizedSize, String('saved-graph-bytes'.length));
-  assert.equal(existsSync(join(ciDir, 'save-snapshot.sqlite.gz')), false);
+  assert.equal(existsSync(join(ciDir, 'save.snapshot')), false);
 });
 
 function createTempDir() {
@@ -1381,3 +1381,9 @@ function readRequestBuffer(req) {
     req.on('error', rejectPromise);
   });
 }
+
+test('computeCacheVersion_scopesSnapshotByFormatAndRelease', () => {
+  const version = computeCacheVersion('v0.3.0');
+  assert.equal(version, createHash('sha256').update('weld-blood-graph-v1|v0.3.0').digest('hex'));
+  assert.notEqual(version, computeCacheVersion('v0.3.1'));
+});

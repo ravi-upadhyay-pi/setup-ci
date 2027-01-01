@@ -22,7 +22,6 @@ const WELD_ASSETS = new Map([
   ['linux:x64', 'weld-linux-x86_64'],
   ['linux:arm64', 'weld-linux-aarch64'],
   ['darwin:arm64', 'weld-macos-aarch64'],
-  ['darwin:x64', 'weld-macos-x86_64'],
   ['win32:x64', 'weld-windows-x86_64.exe'],
 ]);
 
@@ -129,7 +128,7 @@ export function getActionInput(name, defaultValue = '', env = process.env) {
 /** Renders the runner-local `.weld.local` remote cache configuration. */
 export function renderLocalConfig({ remoteCacheAddress, upload = false }) {
   const tls = remoteCacheAddress.startsWith('https://') || remoteCacheAddress.startsWith('grpcs://');
-  return `cache(address = "${escapeStarlarkString(remoteCacheAddress)}", upload = ${upload ? 'True' : 'False'}, tls = ${tls ? 'True' : 'False'})\n`;
+  return `cache(endpoint: "${escapeWeldlangString(remoteCacheAddress)}", upload: ${upload}, tls: ${tls})\n`;
 }
 
 /** Returns the canonical path to Weld's persistent graph database inside `workDir`. */
@@ -211,7 +210,7 @@ export function sanitizeKeySegment(value) {
 
 /** Computes the deterministic cache API version digest for a Weld release tag. */
 export function computeCacheVersion(weldVersion) {
-  return createHash('sha256').update(`weld-graph-snapshot-v1|${weldVersion}`).digest('hex');
+  return createHash('sha256').update(`weld-blood-graph-v1|${weldVersion}`).digest('hex');
 }
 
 /** Computes the lowercase SHA-256 hex digest of a local file. */
@@ -428,8 +427,9 @@ function resolveGitExcludePath(workDir) {
   }
 }
 
-function escapeStarlarkString(value) {
+function escapeWeldlangString(value) {
   return value
+    .replace(/\$/g, () => '$$')
     .replace(/\\/g, '\\\\')
     .replace(/"/g, '\\"')
     .replace(/\n/g, '\\n')
