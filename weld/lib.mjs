@@ -223,6 +223,15 @@ export function stripUrlQuery(text) {
   return String(text).replace(/[?#][^\s'"`<>)}\]]*/g, '');
 }
 
+/** Select exactly one release checksum. Do not accept substring matches or duplicates. */
+export function releaseChecksum(manifest, asset) {
+  const hashes = manifest.split(/\r?\n/)
+    .map(line => /^([0-9a-f]{64}) [ *](.+)$/i.exec(line))
+    .filter(match => match?.[2] === asset);
+  if (hashes.length !== 1) throw new Error(`Expected one SHA-256 checksum for ${asset}`);
+  return hashes[0][1].toLowerCase();
+}
+
 /** Streams a URL to disk with retries, optional gzip decompression, SHA-256 check, atomic rename, and mode 0755 on POSIX. */
 export async function downloadToFile(url, destPath, options = {}) {
   const {
@@ -429,8 +438,8 @@ function resolveGitExcludePath(workDir) {
 
 function escapeWeldlangString(value) {
   return value
-    .replace(/\$/g, () => '$$')
     .replace(/\\/g, '\\\\')
+    .replace(/\$/g, () => '\\$')
     .replace(/"/g, '\\"')
     .replace(/\n/g, '\\n')
     .replace(/\r/g, '\\r')

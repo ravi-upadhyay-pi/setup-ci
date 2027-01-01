@@ -38,6 +38,7 @@ import {
   parseReapiMode,
   removeIfPresent,
   renderLocalConfig,
+  releaseChecksum,
   resolveBinaryName,
   resolvePlatformAsset,
   resolveReapiCacheAsset,
@@ -62,6 +63,7 @@ export async function runMain(env = process.env) {
     version: config.weldVersion,
     assetName: resolvePlatformAsset(),
     expectedSha256: config.weldSha256,
+    verifyRelease: true,
     token: env.GH_TOKEN || env.GITHUB_TOKEN || '',
     allowAnonymousFallback: config.weldRepo !== env.GITHUB_REPOSITORY,
   });
@@ -149,15 +151,29 @@ async function ensureBinaryInstalled({
   version,
   assetName,
   expectedSha256,
+  verifyRelease = false,
   token,
   allowAnonymousFallback = false,
 }) {
   const destPath = join(binDir, binaryName);
   const markerPath = join(binDir, markerName);
+  const base = `https://github.com/${repo}/releases/download/${version}`;
+  if (verifyRelease && !expectedSha256.trim()) {
+    const manifest = `${markerPath}.sha256`;
+    const identity = `${repo}@${version}`;
+    if (!existsSync(manifest) || !existsSync(markerPath) || readFileSync(markerPath, 'utf8').trim() !== identity) {
+      await downloadToFile(`${base}/SHA256SUMS.txt`, manifest, {
+        executable: false,
+        token: allowAnonymousFallback ? '' : token,
+      });
+    }
+    expectedSha256 = releaseChecksum(readFileSync(manifest, 'utf8'), assetName);
+    version = identity;
+  }
   if (isInstalledBinaryValid(destPath, markerPath, version, expectedSha256)) {
     return destPath;
   }
-  const url = `https://github.com/${repo}/releases/download/${version}/${assetName}`;
+  const url = `${base}/${assetName}`;
   const downloadOptions = {
     expectedSha256,
     executable: true,

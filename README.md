@@ -31,7 +31,7 @@ steps:
 |---|---|---|
 | `weld-version` | `v0.3.0` | Release tag in `weld-repo` to install. |
 | `weld-repo` | `ravi-upadhyay-pi/weld` | GitHub repository hosting Weld releases. |
-| `weld-sha256` | `''` | Optional expected SHA-256 hex digest of the downloaded `weld` binary. |
+| `weld-sha256` | `''` | Pinned SHA-256 for `weld`. Defaults to verifying the platform checksum from `SHA256SUMS.txt` in the release. |
 | `reapi-cache-version` | `reapi-cache-latest` | Release tag in `reapi-cache-repo` to install when REAPI caching is enabled. |
 | `reapi-cache-repo` | `ravi-upadhyay-pi/reapi-cache` | GitHub repository hosting `reapi-cache` releases. |
 | `enable-cache` | `true` | Enables Weld graph snapshot restore/save and optional `reapi-cache` REAPI v2 caching. |

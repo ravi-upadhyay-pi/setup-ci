@@ -31,6 +31,7 @@ import {
   isProcessAlive,
   parsePackValidationMode,
   renderLocalConfig,
+  releaseChecksum,
   resolveBinaryName,
   resolvePlatformAsset,
   resolveReapiCacheAsset,
@@ -39,6 +40,12 @@ import {
 } from '../lib.mjs';
 import { runMain } from '../main.mjs';
 import { runPost } from '../post.mjs';
+
+function cacheWeldRelease(binDir, platform = process.platform, arch = process.arch) {
+  const digest = createHash('sha256').update(readFileSync(join(binDir, resolveBinaryName('weld', platform)))).digest('hex');
+  writeFileSync(join(binDir, '.weld-version'), 'ravi-upadhyay-pi/weld@v0.3.0\n');
+  writeFileSync(join(binDir, '.weld-version.sha256'), `${digest}  ${resolvePlatformAsset(platform, arch)}\n`);
+}
 
 const tempDirs = [];
 const activeServers = [];
@@ -817,7 +824,7 @@ if (process.argv.includes('restore')) {
 }
 `,
   );
-  writeFileSync(join(binDir, '.weld-version'), 'v0.3.0\n', 'utf8');
+  cacheWeldRelease(binDir);
   writeFakeBinary(
     binDir,
     'reapi-cache',
@@ -918,7 +925,7 @@ test('runMain_pullRequestEvent_startsReadOnlyReapiCacheWithoutWritableFlag', asy
   mkdirSync(binDir, { recursive: true });
   const pcArgsPath = join(fakeHome, 'pc-args.json');
   writeFakeBinary(binDir, 'weld', '');
-  writeFileSync(join(binDir, '.weld-version'), 'v0.3.0\n', 'utf8');
+  cacheWeldRelease(binDir);
   writeFakeBinary(
     binDir,
     'reapi-cache',
@@ -977,7 +984,7 @@ test('runMain_eagerPackValidation_passesEagerFlagToReapiCache', async () => {
   mkdirSync(binDir, { recursive: true });
   const pcArgsPath = join(fakeHome, 'pc-args.json');
   writeFakeBinary(binDir, 'weld', '');
-  writeFileSync(join(binDir, '.weld-version'), 'v0.3.0\n', 'utf8');
+  cacheWeldRelease(binDir);
   writeFakeBinary(
     binDir,
     'reapi-cache',
@@ -1046,7 +1053,7 @@ if (process.argv.includes('restore')) {
 }
 `,
   );
-  writeFileSync(join(binDir, '.weld-version'), 'v0.3.0\n', 'utf8');
+  cacheWeldRelease(binDir, 'win32', 'x64');
   const { url: baseUrl } = await startServer(async (req, res) => {
     await readRequestBuffer(req);
     if (req.url.endsWith('/GetCacheEntryDownloadURL')) {
@@ -1386,4 +1393,18 @@ test('computeCacheVersion_scopesSnapshotByFormatAndRelease', () => {
   const version = computeCacheVersion('v0.3.0');
   assert.equal(version, createHash('sha256').update('weld-blood-graph-v1|v0.3.0').digest('hex'));
   assert.notEqual(version, computeCacheVersion('v0.3.1'));
+});
+
+test('releaseChecksum_requiresUniqueExactPlatformMatch', () => {
+  const hash = 'a'.repeat(64);
+  const line = `${hash}  weld-linux-x86_64`;
+  assert.equal(releaseChecksum(`${line}\r\n`, 'weld-linux-x86_64'), hash);
+  for (const invalid of [`${line}.exe`, `${line}\n${line}`, 'untrusted  weld-linux-x86_64']) {
+    assert.throws(() => releaseChecksum(invalid, 'weld-linux-x86_64'), /Expected one SHA-256/);
+  }
+});
+
+test('renderLocalConfig_escapesInterpolationInEndpoint', () => {
+  const config = renderLocalConfig({ remoteCacheAddress: 'grpc://$host:1234' });
+  assert.equal(config, 'cache(endpoint: "grpc://\\$host:1234", upload: false, tls: false)\n');
 });

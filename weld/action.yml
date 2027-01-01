@@ -10,7 +10,7 @@ inputs:
     required: false
     default: 'ravi-upadhyay-pi/weld'
   weld-sha256:
-    description: Optional expected SHA-256 hex digest of the downloaded Weld binary.
+    description: Pinned SHA-256 for the Weld binary. By default, verify against the release SHA256SUMS.txt.
     required: false
     default: ''
   reapi-cache-version:
