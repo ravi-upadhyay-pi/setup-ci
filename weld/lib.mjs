@@ -23,6 +23,7 @@ const WELD_ASSETS = new Map([
   ['linux:arm64', 'weld-linux-aarch64'],
   ['darwin:arm64', 'weld-macos-aarch64'],
   ['darwin:x64', 'weld-macos-x86_64'],
+  ['win32:x64', 'weld-windows-x86_64.exe'],
 ]);
 
 const REAPI_CACHE_ASSETS = new Map([
@@ -33,6 +34,7 @@ const REAPI_CACHE_ASSETS = new Map([
 
 const VALID_SAVE_MODES = new Set(['default-branch', 'always', 'never']);
 const VALID_REAPI_MODES = new Set(['auto', 'true', 'false']);
+const VALID_PACK_VALIDATION_MODES = new Set(['lazy', 'eager']);
 const TRUSTED_DEFAULT_BRANCH_EVENTS = new Set(['push', 'schedule', 'workflow_dispatch']);
 const NEVER_WRITABLE_EVENTS = new Set(['pull_request_target', 'merge_group']);
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
@@ -44,6 +46,11 @@ export function resolvePlatformAsset(platform = process.platform, arch = process
     throw new Error(`Unsupported platform for Weld: ${platform}/${arch}`);
   }
   return asset;
+}
+
+/** Resolves the executable filename for the given Node platform. */
+export function resolveBinaryName(baseName, platform = process.platform) {
+  return platform === 'win32' ? `${baseName}.exe` : baseName;
 }
 
 /** Resolves the gzipped reapi-cache release asset name for the given Node platform and architecture. */
@@ -90,6 +97,15 @@ export function parseReapiMode(rawMode) {
     throw new Error(`enable-reapi must be 'auto', 'true', or 'false' (got '${rawMode}')`);
   }
   return rawMode;
+}
+
+/** Validates and normalizes the reapi-cache remote pack validation mode input. */
+export function parsePackValidationMode(rawMode) {
+  const normalized = String(rawMode ?? '').trim().toLowerCase();
+  if (!VALID_PACK_VALIDATION_MODES.has(normalized)) {
+    throw new Error(`reapi-pack-validation must be 'lazy' or 'eager' (got '${rawMode}')`);
+  }
+  return normalized;
 }
 
 /** Parses a strict boolean action input string. */
@@ -208,7 +224,7 @@ export function stripUrlQuery(text) {
   return String(text).replace(/[?#][^\s'"`<>)}\]]*/g, '');
 }
 
-/** Streams a URL to disk with retries, optional gzip decompression, SHA-256 check, atomic rename, and mode 0755. */
+/** Streams a URL to disk with retries, optional gzip decompression, SHA-256 check, atomic rename, and mode 0755 on POSIX. */
 export async function downloadToFile(url, destPath, options = {}) {
   const {
     token = '',
@@ -258,6 +274,21 @@ export function appendPath(directory, env = process.env) {
     return;
   }
   appendFileSync(pathFile, `${directory}\n`, 'utf8');
+}
+
+/** Exports environment variables to `GITHUB_ENV` for subsequent workflow steps. */
+export function appendEnv(values, env = process.env) {
+  const envFile = env.GITHUB_ENV;
+  if (!envFile) {
+    return;
+  }
+  const lines = Object.entries(values)
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .map(([key, value]) => formatEnvEntry(key, String(value)));
+  if (lines.length === 0) {
+    return;
+  }
+  appendFileSync(envFile, lines.join(''), 'utf8');
 }
 
 /** Emits a GitHub Actions notice log command. */
@@ -341,7 +372,7 @@ async function downloadAttempt({ url, destPath, token, normalizedExpected, execu
       error.nonRetryable = true;
       throw error;
     }
-    if (executable) {
+    if (executable && process.platform !== 'win32') {
       chmodSync(tempPath, 0o755);
     }
     renameSync(tempPath, destPath);

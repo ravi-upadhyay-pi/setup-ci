@@ -20,6 +20,7 @@ import { gzipSync } from 'node:zlib';
 import { restoreCacheBlob, saveCacheBlob } from '../gha_cache.mjs';
 import {
   DEFAULT_EXCLUDES,
+  appendEnv,
   buildGraphCacheKey,
   buildGraphRestorePrefix,
   downloadToFile,
@@ -27,7 +28,9 @@ import {
   extractSavedCommit,
   graphDbPath,
   isProcessAlive,
+  parsePackValidationMode,
   renderLocalConfig,
+  resolveBinaryName,
   resolvePlatformAsset,
   resolveReapiCacheAsset,
   sendSignal,
@@ -60,6 +63,7 @@ test('resolvePlatformAsset_supportedPlatforms_returnsExpectedNames', () => {
     ['linux', 'arm64', 'weld-linux-aarch64'],
     ['darwin', 'arm64', 'weld-macos-aarch64'],
     ['darwin', 'x64', 'weld-macos-x86_64'],
+    ['win32', 'x64', 'weld-windows-x86_64.exe'],
   ];
 
   // Act: resolve asset names for each pair.
@@ -73,15 +77,50 @@ test('resolvePlatformAsset_supportedPlatforms_returnsExpectedNames', () => {
 });
 
 test('resolvePlatformAsset_unsupportedPlatform_throwsError', () => {
-  // Arrange: unsupported Windows platform.
+  // Arrange: unsupported Windows ARM64 platform.
   const platform = 'win32';
-  const arch = 'x64';
+  const arch = 'arm64';
 
   // Act: invoke asset resolution.
   const invoke = () => resolvePlatformAsset(platform, arch);
 
   // Assert: clear error naming the unsupported platform.
-  assert.throws(invoke, /Unsupported platform for Weld: win32\/x64/);
+  assert.throws(invoke, /Unsupported platform for Weld: win32\/arm64/);
+});
+
+test('resolveBinaryName_windowsAndPosix_appendsExeOnlyOnWindows', () => {
+  // Arrange: base binary name with Windows and Linux platforms.
+  const baseName = 'weld';
+
+  // Act: resolve executable names on both platforms.
+  const windowsName = resolveBinaryName(baseName, 'win32');
+  const linuxName = resolveBinaryName(baseName, 'linux');
+
+  // Assert: .exe is appended only on Windows.
+  assert.equal(windowsName, 'weld.exe');
+  assert.equal(linuxName, 'weld');
+});
+
+test('parsePackValidationMode_validValues_returnsNormalizedMode', () => {
+  // Arrange: supported pack validation mode strings including whitespace and uppercase.
+  const inputs = ['lazy', 'eager', ' EAGER ', ' Lazy '];
+
+  // Act: parse each input value.
+  const actual = inputs.map((input) => parsePackValidationMode(input));
+
+  // Assert: modes normalize to lowercase canonical strings.
+  assert.deepEqual(actual, ['lazy', 'eager', 'eager', 'lazy']);
+});
+
+test('parsePackValidationMode_invalidMode_throwsError', () => {
+  // Arrange: unsupported pack validation mode.
+  const invalidMode = 'strict';
+
+  // Act: invoke pack validation mode parsing.
+  const invoke = () => parsePackValidationMode(invalidMode);
+
+  // Assert: throws a clear error naming valid modes.
+  assert.throws(invoke, /reapi-pack-validation must be 'lazy' or 'eager' \(got 'strict'\)/);
 });
 
 test('resolveReapiCacheAsset_supportedPlatforms_returnsExpectedGzipNames', () => {
@@ -860,6 +899,7 @@ if (args[0] === 'serve') {
   assert.ok(pcArgs.includes('--store=gha'));
   assert.equal(pcArgs[pcArgs.indexOf('--key-prefix') + 1], 'demo-CI-reapi');
   assert.equal(pcArgs[pcArgs.indexOf('--version-salt') + 1], 'Linux-X64');
+  assert.equal(pcArgs[pcArgs.indexOf('--pack-validation') + 1], 'lazy');
   assert.ok(pcArgs.includes('--writable'));
   assert.equal(
     localConfig,
@@ -924,7 +964,167 @@ if (args[0] === 'serve') {
   // Assert: reapi-cache omitted --writable, config set upload = False, and state recorded read-only.
   assert.equal(stateMap.WELD_CAN_WRITE, 'false');
   assert.equal(pcArgs.includes('--writable'), false);
+  assert.equal(pcArgs[pcArgs.indexOf('--pack-validation') + 1], 'lazy');
   assert.match(localConfig, /upload = False/);
+});
+
+test('runMain_eagerPackValidation_passesEagerFlagToReapiCache', async () => {
+  // Arrange: pre-installed fake binaries with reapi-pack-validation set to eager.
+  const repoDir = initGitRepo();
+  writeFileSync(join(repoDir, 'WELD'), 'repo(name = "demo")\n', 'utf8');
+  const fakeHome = createTempDir();
+  const binDir = join(fakeHome, '.local', 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const pcArgsPath = join(fakeHome, 'pc-args.json');
+  writeFakeBinary(binDir, 'weld', '');
+  writeFileSync(join(binDir, '.weld-version'), 'weld-latest\n', 'utf8');
+  writeFakeBinary(
+    binDir,
+    'reapi-cache',
+    `import { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] === 'serve') {
+  writeFileSync(${JSON.stringify(pcArgsPath)}, JSON.stringify(args));
+  const port = args[args.indexOf('--port') + 1];
+  process.stderr.write('reapi-cache: listening on 127.0.0.1:' + port + '\\n');
+  setInterval(() => {}, 1000);
+}
+`,
+  );
+  writeFileSync(join(binDir, '.reapi-cache-version'), 'reapi-cache-latest\n', 'utf8');
+  const { url: baseUrl } = await startServer(async (req, res) => {
+    await readRequestBuffer(req);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false }));
+  });
+  const stateFile = join(fakeHome, 'github-state.txt');
+  const env = {
+    HOME: fakeHome,
+    PATH: process.env.PATH,
+    GITHUB_WORKSPACE: repoDir,
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_REF: 'refs/pull/99/merge',
+    GITHUB_WORKFLOW: 'Presubmit',
+    RUNNER_OS: 'Linux',
+    RUNNER_ARCH: 'X64',
+    GITHUB_STATE: stateFile,
+    ACTIONS_RESULTS_URL: baseUrl,
+    ACTIONS_RUNTIME_TOKEN: 'runtime-token',
+    'INPUT_ENABLE-REAPI': 'true',
+    'INPUT_REAPI-PACK-VALIDATION': 'eager',
+  };
+
+  // Act: run main action with eager pack validation enabled.
+  await runMain(env);
+  const stateMap = parseStateFile(stateFile);
+  spawnedPids.push(Number(stateMap.WELD_REAPI_CACHE_PID));
+  const pcArgs = JSON.parse(readFileSync(pcArgsPath, 'utf8'));
+
+  // Assert: reapi-cache received --pack-validation eager.
+  assert.equal(pcArgs[pcArgs.indexOf('--pack-validation') + 1], 'eager');
+});
+
+test('runMain_windowsAutoReapiMode_restoresSnapshotAndSkipsMissingReapiCache', async () => {
+  // Arrange: simulate win32/x64 host with weld.exe installed, mock Cache v2 server, and auto REAPI mode.
+  const repoDir = initGitRepo();
+  writeFileSync(join(repoDir, 'WELD'), 'repo(name = "demo")\n', 'utf8');
+  const fakeHome = createTempDir();
+  const binDir = join(fakeHome, '.local', 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const weldLogPath = join(fakeHome, 'weld-args.log');
+  writeFakeBinary(
+    binDir,
+    'weld.exe',
+    `import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+appendFileSync(${JSON.stringify(weldLogPath)}, process.argv.slice(2).join(' ') + '\\n');
+if (process.argv.includes('restore')) {
+  const repoIdx = process.argv.indexOf('--repo');
+  const repo = process.argv[repoIdx + 1];
+  mkdirSync(join(repo, 'weld-out'), { recursive: true });
+  writeFileSync(join(repo, 'weld-out', 'graph.db'), 'restored-db');
+}
+`,
+  );
+  writeFileSync(join(binDir, '.weld-version'), 'weld-latest\n', 'utf8');
+  const { url: baseUrl } = await startServer(async (req, res) => {
+    await readRequestBuffer(req);
+    if (req.url.endsWith('/GetCacheEntryDownloadURL')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          matchedKey: 'demo-Windows-X64-CI-0123456789abcdef0123456789abcdef01234567',
+          signedDownloadUrl: `${baseUrl}/blob/snap?sig=secret`,
+        }),
+      );
+      return;
+    }
+    if (req.url.startsWith('/blob/snap')) {
+      res.writeHead(200);
+      res.end('fake-gzip-snapshot');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const stateFile = join(fakeHome, 'github-state.txt');
+  const env = {
+    HOME: fakeHome,
+    PATH: process.env.PATH,
+    GITHUB_WORKSPACE: repoDir,
+    GITHUB_EVENT_NAME: 'push',
+    GITHUB_REF: 'refs/heads/main',
+    GITHUB_WORKFLOW: 'CI',
+    RUNNER_OS: 'Windows',
+    RUNNER_ARCH: 'X64',
+    GITHUB_STATE: stateFile,
+    ACTIONS_RESULTS_URL: baseUrl,
+    ACTIONS_RUNTIME_TOKEN: 'runtime-token',
+    'INPUT_CACHE-KEY-PREFIX': 'demo',
+    'INPUT_ENABLE-REAPI': 'auto',
+  };
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const originalArch = Object.getOwnPropertyDescriptor(process, 'arch');
+  const originalStdoutWrite = process.stdout.write;
+  let capturedStdout = '';
+  Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+  Object.defineProperty(process, 'arch', { value: 'x64', configurable: true });
+  process.stdout.write = (chunk, encoding, callback) => {
+    capturedStdout += String(chunk);
+    return originalStdoutWrite.call(process.stdout, chunk, encoding, callback);
+  };
+
+  // Act: run main action on simulated win32/x64 host.
+  try {
+    await runMain(env);
+  } finally {
+    Object.defineProperty(process, 'platform', originalPlatform);
+    Object.defineProperty(process, 'arch', originalArch);
+    process.stdout.write = originalStdoutWrite;
+  }
+  const stateMap = parseStateFile(stateFile);
+  const weldLog = readFileSync(weldLogPath, 'utf8');
+
+  // Assert: snapshot restore ran via weld.exe while missing reapi-cache asset was skipped cleanly.
+  assert.equal(stateMap.WELD_BIN, join(binDir, 'weld.exe'));
+  assert.equal(stateMap.WELD_REAPI_CACHE_PID, undefined);
+  assert.equal(existsSync(join(repoDir, '.weld.local')), false);
+  assert.match(weldLog, new RegExp(`--repo ${escapeRegex(repoDir)} state restore `));
+  assert.match(capturedStdout, /Skipping reapi-cache REAPI cache: Unsupported platform for reapi-cache: win32\/x64\./);
+});
+
+test('appendEnv_validEntries_writesGithubEnvFile', () => {
+  // Arrange: temporary GITHUB_ENV file.
+  const dir = createTempDir();
+  const envFile = join(dir, 'github_env');
+  writeFileSync(envFile, '', 'utf8');
+
+  // Act: export WELD_NO_DAEMON via appendEnv.
+  appendEnv({ WELD_NO_DAEMON: '1', IGNORED_EMPTY: '' }, { GITHUB_ENV: envFile });
+
+  // Assert: non-empty entry is appended in GITHUB_ENV format.
+  assert.equal(readFileSync(envFile, 'utf8'), 'WELD_NO_DAEMON=1\n');
 });
 
 test('runPost_dirtyCheckout_skipsSnapshotSave', async () => {
@@ -1126,9 +1326,19 @@ function initGitRepo() {
 
 function writeFakeBinary(dir, name, source) {
   const filePath = join(dir, name);
-  writeFileSync(filePath, `#!${process.execPath}\n${source}`, 'utf8');
+  if (name.endsWith('.exe')) {
+    const implPath = join(dir, `${name}.mjs`);
+    writeFileSync(implPath, source, 'utf8');
+    writeFileSync(filePath, `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(implPath)} "$@"\n`, 'utf8');
+  } else {
+    writeFileSync(filePath, `#!${process.execPath}\n${source}`, 'utf8');
+  }
   chmodSync(filePath, 0o755);
   return filePath;
+}
+
+function shellQuote(value) {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function sha256Hex(buffer) {

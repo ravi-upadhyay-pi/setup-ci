@@ -34,6 +34,7 @@ steps:
 | `reapi-cache-repo` | `ravi-upadhyay-pi/reapi-cache` | GitHub repository hosting `reapi-cache` releases. |
 | `enable-cache` | `true` | Enables Weld graph snapshot restore/save and optional `reapi-cache` REAPI v2 caching. |
 | `enable-reapi` | `auto` | `'auto'` starts `reapi-cache` when the release asset and `ACTIONS_RESULTS_URL` are available; `'true'` requires it; `'false'` uses graph snapshot + local CAS only. |
+| `reapi-pack-validation` | `lazy` | `'lazy'` skips eager per-pack GHA metadata probes on `GetActionResult` and read-only `FindMissingBlobs` (relying on Weld eviction recovery); `'eager'` validates every referenced pack before returning hits. |
 | `save-cache` | `default-branch` | `'default-branch'` writes only on trusted default-branch events (`push`, `schedule`, `workflow_dispatch`); `'always'` allows same-repo branch/PR writes while still blocking forks, `pull_request_target`, and `merge_group`; `'never'` disables writes. |
 | `cache-key-prefix` | `weld-graph` | Prefix for Weld graph snapshot cache keys. |
 | `working-directory` | `.` | Repository root containing `WELD`. |

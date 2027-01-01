@@ -16,6 +16,7 @@ import { pathToFileURL } from 'node:url';
 import { hasGhaCacheEnv, restoreCacheBlob } from './gha_cache.mjs';
 import {
   DEFAULT_EXCLUDES,
+  appendEnv,
   appendPath,
   appendState,
   buildGraphCacheKey,
@@ -33,9 +34,11 @@ import {
   logNotice,
   logWarning,
   parseBoolInput,
+  parsePackValidationMode,
   parseReapiMode,
   removeIfPresent,
   renderLocalConfig,
+  resolveBinaryName,
   resolvePlatformAsset,
   resolveReapiCacheAsset,
   sanitizeKeySegment,
@@ -50,10 +53,10 @@ const execFileAsync = promisify(execFile);
 /** Installs Weld, restores an optional graph snapshot, and starts reapi-cache REAPI when enabled. */
 export async function runMain(env = process.env) {
   const config = readConfig(env);
-  const binDir = join(env.HOME || homedir(), '.local', 'bin');
+  const binDir = join(env.HOME || env.USERPROFILE || homedir(), '.local', 'bin');
   const weldPath = await ensureBinaryInstalled({
     binDir,
-    binaryName: 'weld',
+    binaryName: resolveBinaryName('weld'),
     markerName: '.weld-version',
     repo: config.weldRepo,
     version: config.weldVersion,
@@ -63,6 +66,9 @@ export async function runMain(env = process.env) {
     allowAnonymousFallback: config.weldRepo !== env.GITHUB_REPOSITORY,
   });
   appendPath(binDir, env);
+  if (!env.WELD_NO_DAEMON) {
+    appendEnv({ WELD_NO_DAEMON: '1' }, env);
+  }
   execFileSync(weldPath, ['--version'], { stdio: 'inherit', env });
   if (!config.enableCache) {
     return;
@@ -124,6 +130,7 @@ function readConfig(env) {
     reapiCacheRepo: getActionInput('reapi-cache-repo', 'ravi-upadhyay-pi/reapi-cache', env),
     enableCache: parseBoolInput('enable-cache', getActionInput('enable-cache', 'true', env)),
     enableReapi: parseReapiMode(getActionInput('enable-reapi', 'auto', env)),
+    reapiPackValidation: parsePackValidationMode(getActionInput('reapi-pack-validation', 'lazy', env)),
     saveMode: getActionInput('save-cache', 'default-branch', env),
     cacheKeyPrefix: getActionInput('cache-key-prefix', 'weld-graph', env),
     workDir: resolve(env.GITHUB_WORKSPACE || process.cwd(), workingDirectory),
@@ -258,7 +265,7 @@ async function trySetupReapi({ config, binDir, ciDir, canWrite, os, arch, workfl
   try {
     reapiCachePath = await ensureBinaryInstalled({
       binDir,
-      binaryName: 'reapi-cache',
+      binaryName: resolveBinaryName('reapi-cache'),
       markerName: '.reapi-cache-version',
       repo: config.reapiCacheRepo,
       version: config.reapiCacheVersion,
@@ -274,7 +281,15 @@ async function trySetupReapi({ config, binDir, ciDir, canWrite, os, arch, workfl
   try {
     const keyPrefix = `${sanitizeKeySegment(config.cacheKeyPrefix)}-${sanitizeKeySegment(workflow)}-reapi`;
     const versionSalt = `${sanitizeKeySegment(os)}-${sanitizeKeySegment(arch)}`;
-    started = await startReapiCache({ reapiCachePath, ciDir, canWrite, keyPrefix, versionSalt, env });
+    started = await startReapiCache({
+      reapiCachePath,
+      ciDir,
+      canWrite,
+      keyPrefix,
+      versionSalt,
+      packValidation: config.reapiPackValidation,
+      env,
+    });
     writeFileSync(
       join(config.workDir, '.weld.local'),
       renderLocalConfig({ remoteCacheAddress: `grpc://127.0.0.1:${started.port}`, upload: canWrite }),
@@ -304,7 +319,15 @@ function handleReapiUnavailable(required, reason) {
   logNotice(`Skipping reapi-cache REAPI cache: ${reason}.`);
 }
 
-async function startReapiCache({ reapiCachePath, ciDir, canWrite, keyPrefix, versionSalt, env }) {
+async function startReapiCache({
+  reapiCachePath,
+  ciDir,
+  canWrite,
+  keyPrefix,
+  versionSalt,
+  packValidation,
+  env,
+}) {
   mkdirSync(ciDir, { recursive: true });
   const cacheWorkDir = join(ciDir, 'reapi-cache-work');
   mkdirSync(cacheWorkDir, { recursive: true });
@@ -323,6 +346,8 @@ async function startReapiCache({ reapiCachePath, ciDir, canWrite, keyPrefix, ver
     keyPrefix,
     '--version-salt',
     versionSalt,
+    '--pack-validation',
+    packValidation,
     ...(canWrite ? ['--writable'] : []),
   ];
   const child = spawn(reapiCachePath, args, { detached: true, stdio: ['ignore', logFd, logFd], env });

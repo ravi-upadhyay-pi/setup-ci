@@ -29,6 +29,10 @@ inputs:
     description: "REAPI cache mode: 'auto' (use reapi-cache when available), 'true' (require it), or 'false' (graph snapshot + local CAS only)."
     required: false
     default: 'auto'
+  reapi-pack-validation:
+    description: "reapi-cache remote pack validation mode: 'lazy' (default for Weld; 0 eager metadata calls, evict on read) or 'eager' (validate every pack on ActionCache hit)."
+    required: false
+    default: 'lazy'
   save-cache:
     description: "When to write graph snapshots and remote cache entries: 'default-branch' (trusted non-PR default-branch refs only), 'always' (still excludes forks, pull_request_target, and merge_group), or 'never'."
     required: false
