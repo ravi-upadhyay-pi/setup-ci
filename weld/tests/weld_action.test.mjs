@@ -1408,3 +1408,35 @@ test('renderLocalConfig_escapesInterpolationInEndpoint', () => {
   const config = renderLocalConfig({ remoteCacheAddress: 'grpc://$host:1234' });
   assert.equal(config, 'cache(endpoint: "grpc://\\$host:1234", upload: false, tls: false)\n');
 });
+
+for (const valid of [true, false]) {
+  test(`runMain_coldDownload_${valid ? 'installsAndRechecksCachedBinary' : 'rejectsDigestMismatch'}`, async t => {
+    const home = createTempDir();
+    const env = {
+      HOME: home, PATH: process.env.PATH, GITHUB_REPOSITORY: 'org/consumer',
+      GITHUB_TOKEN: 'mock-only', 'INPUT_ENABLE-CACHE': 'false',
+    };
+    const asset = resolvePlatformAsset();
+    const base = 'https://github.com/ravi-upadhyay-pi/weld/releases/download/v0.3.0';
+    const binary = '#!/bin/sh\necho 0.3.0\n';
+    const expected = createHash('sha256').update(binary).digest('hex');
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (url, { headers }) => {
+      assert.equal(headers.Authorization, undefined);
+      requests.push(url);
+      if (url === `${base}/SHA256SUMS.txt`) return new Response(`${expected}  ${asset}\n`);
+      assert.equal(url, `${base}/${asset}`);
+      return new Response(valid ? binary : 'corrupt');
+    });
+    const path = join(home, '.local', 'bin', resolveBinaryName('weld'));
+    if (valid) {
+      await runMain(env);
+      await runMain(env);
+      assert.equal(readFileSync(path, 'utf8'), binary);
+    } else {
+      await assert.rejects(runMain(env), /SHA-256 mismatch/);
+      assert.equal(existsSync(path), false);
+    }
+    assert.deepEqual(requests, [`${base}/SHA256SUMS.txt`, `${base}/${asset}`]);
+  });
+}

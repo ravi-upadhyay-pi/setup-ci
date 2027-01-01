@@ -64,8 +64,7 @@ export async function runMain(env = process.env) {
     assetName: resolvePlatformAsset(),
     expectedSha256: config.weldSha256,
     verifyRelease: true,
-    token: env.GH_TOKEN || env.GITHUB_TOKEN || '',
-    allowAnonymousFallback: config.weldRepo !== env.GITHUB_REPOSITORY,
+    token: config.weldRepo === env.GITHUB_REPOSITORY ? env.GH_TOKEN || env.GITHUB_TOKEN || '' : '',
   });
   appendPath(binDir, env);
   if (!env.WELD_NO_DAEMON) {
@@ -153,7 +152,6 @@ async function ensureBinaryInstalled({
   expectedSha256,
   verifyRelease = false,
   token,
-  allowAnonymousFallback = false,
 }) {
   const destPath = join(binDir, binaryName);
   const markerPath = join(binDir, markerName);
@@ -164,7 +162,7 @@ async function ensureBinaryInstalled({
     if (!existsSync(manifest) || !existsSync(markerPath) || readFileSync(markerPath, 'utf8').trim() !== identity) {
       await downloadToFile(`${base}/SHA256SUMS.txt`, manifest, {
         executable: false,
-        token: allowAnonymousFallback ? '' : token,
+        token,
       });
     }
     expectedSha256 = releaseChecksum(readFileSync(manifest, 'utf8'), assetName);
@@ -180,15 +178,7 @@ async function ensureBinaryInstalled({
     gunzip: assetName.endsWith('.gz'),
   };
   mkdirSync(binDir, { recursive: true });
-  try {
-    await downloadToFile(url, destPath, { ...downloadOptions, token });
-  } catch (error) {
-    // A repo-scoped GITHUB_TOKEN returns 401/403/404 when fetching releases from another public repo.
-    if (!token || !allowAnonymousFallback || ![401, 403, 404].includes(error.statusCode)) {
-      throw error;
-    }
-    await downloadToFile(url, destPath, { ...downloadOptions, token: '' });
-  }
+  await downloadToFile(url, destPath, { ...downloadOptions, token });
   writeFileSync(markerPath, `${version}\n`, 'utf8');
   return destPath;
 }
