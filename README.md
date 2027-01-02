@@ -10,7 +10,7 @@ Installs the `weld` binary (pure Node 24 stdlib, zero `npm` dependencies), optio
 
 All CI-generated files (`.weld.local`, `weld-out`, `.weld-ci`) are excluded via `.git/info/exclude` so `git status` stays clean and repository configs stay untouched.
 
-The default release is Weld 0.5.0. It reads Weldlang rules and a unified `BUILD` file with `repo(...)`. Snapshot versions are isolated by the Weld release and graph format.
+The default release is Weld 0.5.1. It reads Weldlang rules and a unified `BUILD` file with `repo(...)`. Snapshot versions are isolated by the Weld release and graph format.
 
 #### Usage
 
@@ -29,7 +29,7 @@ steps:
 
 | Input | Default | Description |
 |---|---|---|
-| `weld-version` | `v0.5.0` | Release tag in `weld-repo` to install. |
+| `weld-version` | `v0.5.1` | Release tag in `weld-repo` to install. |
 | `weld-repo` | `ravi-upadhyay-pi/weld` | GitHub repository hosting Weld releases. |
 | `weld-sha256` | `''` | Pinned SHA-256 for `weld`. Defaults to verifying the platform checksum from `SHA256SUMS.txt` in the release. |
 | `reapi-cache-version` | `reapi-cache-latest` | Release tag in `reapi-cache-repo` to install when REAPI caching is enabled. |

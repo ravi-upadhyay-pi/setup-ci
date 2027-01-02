@@ -31,7 +31,7 @@ function readPostState(env) {
     workDir: env.STATE_WELD_WORKDIR || '',
     canWrite: env.STATE_WELD_CAN_WRITE === 'true',
     snapshotKey: env.STATE_WELD_SNAPSHOT_KEY || '',
-    weldVersion: env.STATE_WELD_VERSION || 'v0.5.0',
+    weldVersion: env.STATE_WELD_VERSION || 'v0.5.1',
     ciDir: env.STATE_WELD_CI_DIR || '',
     reapiCacheBin: env.STATE_WELD_REAPI_CACHE_BIN || '',
     reapiCachePid: parsePositiveInt(env.STATE_WELD_REAPI_CACHE_PID),
