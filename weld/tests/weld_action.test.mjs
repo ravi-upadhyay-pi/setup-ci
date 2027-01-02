@@ -43,7 +43,7 @@ import { runPost } from '../post.mjs';
 
 function cacheWeldRelease(binDir, platform = process.platform, arch = process.arch) {
   const digest = createHash('sha256').update(readFileSync(join(binDir, resolveBinaryName('weld', platform)))).digest('hex');
-  writeFileSync(join(binDir, '.weld-version'), 'ravi-upadhyay-pi/weld@v0.4.0\n');
+  writeFileSync(join(binDir, '.weld-version'), 'ravi-upadhyay-pi/weld@v0.5.0\n');
   writeFileSync(join(binDir, '.weld-version.sha256'), `${digest}  ${resolvePlatformAsset(platform, arch)}\n`);
 }
 
@@ -1155,7 +1155,7 @@ writeFileSync(${JSON.stringify(markerPath)}, process.argv.slice(2).join(' '));
     STATE_WELD_WORKDIR: repoDir,
     STATE_WELD_CAN_WRITE: 'true',
     STATE_WELD_SNAPSHOT_KEY: 'weld-graph-key',
-    STATE_WELD_VERSION: 'v0.4.0',
+    STATE_WELD_VERSION: 'v0.5.0',
     STATE_WELD_CI_DIR: join(repoDir, '.weld-ci'),
     POST_JOB_STATUS: 'success',
     ACTIONS_RESULTS_URL: 'http://127.0.0.1:1',
@@ -1189,7 +1189,7 @@ writeFileSync(${JSON.stringify(markerPath)}, 'called');
     STATE_WELD_WORKDIR: repoDir,
     STATE_WELD_CAN_WRITE: 'true',
     STATE_WELD_SNAPSHOT_KEY: 'weld-graph-key',
-    STATE_WELD_VERSION: 'v0.4.0',
+    STATE_WELD_VERSION: 'v0.5.0',
     STATE_WELD_CI_DIR: join(repoDir, '.weld-ci'),
     ACTIONS_RESULTS_URL: 'http://127.0.0.1:1',
     ACTIONS_RUNTIME_TOKEN: 'token',
@@ -1232,7 +1232,7 @@ writeFileSync(${JSON.stringify(flushMarker)}, process.argv.slice(2).join(' '));
     STATE_WELD_WORKDIR: repoDir,
     STATE_WELD_CAN_WRITE: 'true',
     STATE_WELD_SNAPSHOT_KEY: 'weld-graph-key',
-    STATE_WELD_VERSION: 'v0.4.0',
+    STATE_WELD_VERSION: 'v0.5.0',
     STATE_WELD_CI_DIR: join(repoDir, '.weld-ci'),
     STATE_WELD_REAPI_CACHE_BIN: pcBin,
     STATE_WELD_REAPI_CACHE_PID: String(daemon.pid),
@@ -1298,7 +1298,7 @@ if (args[0] === '--repo' && args[2] === 'state' && args[3] === 'save') {
     STATE_WELD_WORKDIR: repoDir,
     STATE_WELD_CAN_WRITE: 'true',
     STATE_WELD_SNAPSHOT_KEY: 'weld-graph-clean-key',
-    STATE_WELD_VERSION: 'v0.4.0',
+    STATE_WELD_VERSION: 'v0.5.0',
     STATE_WELD_CI_DIR: ciDir,
     POST_JOB_STATUS: 'success',
     ACTIONS_RESULTS_URL: baseUrl,
@@ -1390,8 +1390,8 @@ function readRequestBuffer(req) {
 }
 
 test('computeCacheVersion_scopesSnapshotByFormatAndRelease', () => {
-  const version = computeCacheVersion('v0.4.0');
-  assert.equal(version, createHash('sha256').update('weld-blood-graph-v1|v0.4.0').digest('hex'));
+  const version = computeCacheVersion('v0.5.0');
+  assert.equal(version, createHash('sha256').update('weld-blood-graph-v1|v0.5.0').digest('hex'));
   assert.notEqual(version, computeCacheVersion('v0.4.1'));
 });
 
@@ -1417,8 +1417,8 @@ for (const valid of [true, false]) {
       GITHUB_TOKEN: 'mock-only', 'INPUT_ENABLE-CACHE': 'false',
     };
     const asset = resolvePlatformAsset();
-    const base = 'https://github.com/ravi-upadhyay-pi/weld/releases/download/v0.4.0';
-    const binary = '#!/bin/sh\necho 0.4.0\n';
+    const base = 'https://github.com/ravi-upadhyay-pi/weld/releases/download/v0.5.0';
+    const binary = '#!/bin/sh\necho 0.5.0\n';
     const expected = createHash('sha256').update(binary).digest('hex');
     const requests = [];
     t.mock.method(globalThis, 'fetch', async (url, { headers }) => {
