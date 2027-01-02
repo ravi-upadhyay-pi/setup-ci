@@ -4,13 +4,13 @@ inputs:
   weld-version:
     description: Weld release tag in weld-repo to install.
     required: false
-    default: 'weld-latest'
+    default: 'v0.4.0'
   weld-repo:
     description: GitHub repository hosting Weld release binaries.
     required: false
     default: 'ravi-upadhyay-pi/weld'
   weld-sha256:
-    description: Optional expected SHA-256 hex digest of the downloaded Weld binary.
+    description: Pinned SHA-256 for the Weld binary. By default, verify against the release SHA256SUMS.txt.
     required: false
     default: ''
   reapi-cache-version:
@@ -42,7 +42,7 @@ inputs:
     required: false
     default: 'weld-graph'
   working-directory:
-    description: Repository root containing WELD.
+    description: Repository root containing BUILD.
     required: false
     default: '.'
 runs:

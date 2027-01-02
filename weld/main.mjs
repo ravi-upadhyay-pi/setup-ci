@@ -38,6 +38,7 @@ import {
   parseReapiMode,
   removeIfPresent,
   renderLocalConfig,
+  releaseChecksum,
   resolveBinaryName,
   resolvePlatformAsset,
   resolveReapiCacheAsset,
@@ -62,8 +63,8 @@ export async function runMain(env = process.env) {
     version: config.weldVersion,
     assetName: resolvePlatformAsset(),
     expectedSha256: config.weldSha256,
-    token: env.GH_TOKEN || env.GITHUB_TOKEN || '',
-    allowAnonymousFallback: config.weldRepo !== env.GITHUB_REPOSITORY,
+    verifyRelease: true,
+    token: config.weldRepo === env.GITHUB_REPOSITORY ? env.GH_TOKEN || env.GITHUB_TOKEN || '' : '',
   });
   appendPath(binDir, env);
   if (!env.WELD_NO_DAEMON) {
@@ -77,7 +78,7 @@ export async function runMain(env = process.env) {
     throw new Error(`working-directory does not exist: ${config.workDir}`);
   }
   if (!hasRepoMarker(config.workDir)) {
-    logWarning(`No WELD found in '${config.workDir}'; check working-directory if this is unintended.`);
+    logWarning(`No BUILD found in '${config.workDir}'; check working-directory if this is unintended.`);
   }
   const canWrite = shouldSaveCache(config.saveMode, env);
   const ciDir = join(config.workDir, '.weld-ci');
@@ -123,7 +124,7 @@ export async function runMain(env = process.env) {
 function readConfig(env) {
   const workingDirectory = getActionInput('working-directory', '.', env);
   return {
-    weldVersion: getActionInput('weld-version', 'weld-latest', env),
+    weldVersion: getActionInput('weld-version', 'v0.4.0', env),
     weldRepo: getActionInput('weld-repo', 'ravi-upadhyay-pi/weld', env),
     weldSha256: getActionInput('weld-sha256', '', env),
     reapiCacheVersion: getActionInput('reapi-cache-version', 'reapi-cache-latest', env),
@@ -138,7 +139,7 @@ function readConfig(env) {
 }
 
 function hasRepoMarker(workDir) {
-  return existsSync(join(workDir, 'WELD'));
+  return existsSync(join(workDir, 'BUILD'));
 }
 
 async function ensureBinaryInstalled({
@@ -149,30 +150,35 @@ async function ensureBinaryInstalled({
   version,
   assetName,
   expectedSha256,
+  verifyRelease = false,
   token,
-  allowAnonymousFallback = false,
 }) {
   const destPath = join(binDir, binaryName);
   const markerPath = join(binDir, markerName);
+  const base = `https://github.com/${repo}/releases/download/${version}`;
+  if (verifyRelease && !expectedSha256.trim()) {
+    const manifest = `${markerPath}.sha256`;
+    const identity = `${repo}@${version}`;
+    if (!existsSync(manifest) || !existsSync(markerPath) || readFileSync(markerPath, 'utf8').trim() !== identity) {
+      await downloadToFile(`${base}/SHA256SUMS.txt`, manifest, {
+        executable: false,
+        token,
+      });
+    }
+    expectedSha256 = releaseChecksum(readFileSync(manifest, 'utf8'), assetName);
+    version = identity;
+  }
   if (isInstalledBinaryValid(destPath, markerPath, version, expectedSha256)) {
     return destPath;
   }
-  const url = `https://github.com/${repo}/releases/download/${version}/${assetName}`;
+  const url = `${base}/${assetName}`;
   const downloadOptions = {
     expectedSha256,
     executable: true,
     gunzip: assetName.endsWith('.gz'),
   };
   mkdirSync(binDir, { recursive: true });
-  try {
-    await downloadToFile(url, destPath, { ...downloadOptions, token });
-  } catch (error) {
-    // A repo-scoped GITHUB_TOKEN returns 401/403/404 when fetching releases from another public repo.
-    if (!token || !allowAnonymousFallback || ![401, 403, 404].includes(error.statusCode)) {
-      throw error;
-    }
-    await downloadToFile(url, destPath, { ...downloadOptions, token: '' });
-  }
+  await downloadToFile(url, destPath, { ...downloadOptions, token });
   writeFileSync(markerPath, `${version}\n`, 'utf8');
   return destPath;
 }
@@ -198,7 +204,7 @@ async function tryRestoreGraphSnapshot({ weldPath, workDir, ciDir, snapshotKey, 
     return;
   }
   mkdirSync(ciDir, { recursive: true });
-  const tempPath = join(ciDir, 'restore-snapshot.sqlite.gz');
+  const tempPath = join(ciDir, 'restore.snapshot');
   try {
     const restored = await restoreCacheBlob({
       key: snapshotKey,

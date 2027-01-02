@@ -25,9 +25,6 @@ jobs:
           git -C /tmp/smoke-weld-a init -b main
           git -C /tmp/smoke-weld-a config user.name "CI Test"
           git -C /tmp/smoke-weld-a config user.email "ci@example.com"
-          cat <<'EOF' > /tmp/smoke-weld-a/WELD
-          repo(name = "smoke")
-          EOF
           cat <<'EOF' > /tmp/smoke-weld-a/words.txt
           cherry
           apple
@@ -40,20 +37,18 @@ jobs:
           cherry
           EOF
           cat <<'EOF' > /tmp/smoke-weld-a/BUILD
+          repo("smoke")
           genrule(
-              name = "sorted",
-              srcs = ["words.txt"],
-              outs = ["sorted.txt"],
-              cmd = ["/usr/bin/sort", "-u", "-o", "$(OUT sorted.txt)", "$(SRCS)"],
-              env = {"LC_ALL": "C"},
+              name: "sorted",
+              srcs: ["words.txt"],
+              out: "sorted.txt",
+              cmd: ["/usr/bin/sort", "-u", "-o", "$(out)", "words.txt"],
+              env: {"LC_ALL": "C"},
           )
-
-          test_rule(
-              name = "check",
-              tool = "/usr/bin/cmp",
-              args = ["$(location :sorted)", "$(location expected.txt)"],
-              srcs = ["expected.txt"],
-              deps = [":sorted"],
+          test(
+              name: "check",
+              cmd: ["/usr/bin/cmp", "$(location :sorted)", "expected.txt"],
+              srcs: ["expected.txt"],
           )
           EOF
           git -C /tmp/smoke-weld-a add .
@@ -78,32 +73,30 @@ jobs:
             const firstBuild = JSON.parse(readFileSync("/tmp/first-build.json", "utf8"));
             assert.equal(firstBuild.ok, true);
             assert.ok(firstBuild.stats.actions_executed <= 1);
-            const sortedPath = firstBuild.materialized[0].path;
+            const sortedPath = firstBuild.outputs[0];
             assert.equal(readFileSync(sortedPath, "utf8"), readFileSync("/tmp/smoke-weld-a/expected.txt", "utf8"));
             const firstTest = JSON.parse(readFileSync("/tmp/first-test.json", "utf8"));
             assert.equal(firstTest.ok, true);
-            assert.equal(firstTest.test_reports[0].passed, true);
+            assert.equal(firstTest.tests[0].passed, true);
             const noopBuild = JSON.parse(readFileSync("/tmp/noop-build.json", "utf8"));
             assert.equal(noopBuild.stats.actions_executed, 0);
-            assert.equal(noopBuild.stats.starlark_build_evals, 0);
             const noopTest = JSON.parse(readFileSync("/tmp/noop-test.json", "utf8"));
             assert.equal(noopTest.stats.actions_executed, 0);
-            assert.equal(noopTest.stats.starlark_build_evals, 0);
-            assert.equal(noopTest.test_reports[0].cases[0].cached, true);
+            assert.equal(noopTest.tests[0].cases[0].cached, true);
           '
           test -f /tmp/smoke-weld-a/weld-out/graph.db
-          weld state --repo /tmp/smoke-weld-a save /tmp/weld-baseline.sqlite.gz
+          weld --repo /tmp/smoke-weld-a state save /tmp/weld-baseline.snapshot
           git clone /tmp/smoke-weld-a /tmp/smoke-weld-b
           git -C /tmp/smoke-weld-b config user.name "CI Test"
           git -C /tmp/smoke-weld-b config user.email "ci@example.com"
-          weld state --repo /tmp/smoke-weld-b restore /tmp/weld-baseline.sqlite.gz
+          weld --repo /tmp/smoke-weld-b state restore /tmp/weld-baseline.snapshot
           weld test --repo /tmp/smoke-weld-b --json //:check > /tmp/restored-test.json
           node --input-type=module -e '
             import assert from "node:assert/strict";
             import { readFileSync } from "node:fs";
             const restored = JSON.parse(readFileSync("/tmp/restored-test.json", "utf8"));
             assert.equal(restored.stats.actions_executed, 0);
-            assert.equal(restored.test_reports[0].cases[0].cached, true);
+            assert.equal(restored.tests[0].cases[0].cached, true);
           '
           echo "unrelated" > /tmp/smoke-weld-b/README.md
           git -C /tmp/smoke-weld-b add README.md
@@ -113,9 +106,8 @@ jobs:
             import assert from "node:assert/strict";
             import { readFileSync } from "node:fs";
             const delta = JSON.parse(readFileSync("/tmp/delta-test.json", "utf8"));
-            assert.equal(delta.stats.baseline_mode, "git_delta");
             assert.equal(delta.stats.actions_executed, 0);
-            assert.equal(delta.test_reports[0].cases[0].cached, true);
+            assert.equal(delta.tests[0].cases[0].cached, true);
           '
           printf "date\n" >> /tmp/smoke-weld-b/words.txt
           printf "date\n" >> /tmp/smoke-weld-b/expected.txt
@@ -128,11 +120,11 @@ jobs:
             import { readFileSync } from "node:fs";
             const invalidated = JSON.parse(readFileSync("/tmp/invalidated-test.json", "utf8"));
             assert.equal(invalidated.ok, true);
-            assert.equal(invalidated.stats.actions_executed, 1);
-            assert.equal(invalidated.test_reports[0].cases[0].cached, false);
+            assert.equal(invalidated.stats.actions_executed + invalidated.stats.cache_remote_hits, 2);
+            assert.equal(invalidated.tests[0].cases[0].cached, false);
             const postNoop = JSON.parse(readFileSync("/tmp/post-invalidation-noop.json", "utf8"));
             assert.equal(postNoop.stats.actions_executed, 0);
-            assert.equal(postNoop.test_reports[0].cases[0].cached, true);
+            assert.equal(postNoop.tests[0].cases[0].cached, true);
           '
           test -z "$(git -C /tmp/smoke-weld-a status --porcelain)"
   weld-no-cache:

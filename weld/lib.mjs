@@ -22,7 +22,6 @@ const WELD_ASSETS = new Map([
   ['linux:x64', 'weld-linux-x86_64'],
   ['linux:arm64', 'weld-linux-aarch64'],
   ['darwin:arm64', 'weld-macos-aarch64'],
-  ['darwin:x64', 'weld-macos-x86_64'],
   ['win32:x64', 'weld-windows-x86_64.exe'],
 ]);
 
@@ -129,7 +128,7 @@ export function getActionInput(name, defaultValue = '', env = process.env) {
 /** Renders the runner-local `.weld.local` remote cache configuration. */
 export function renderLocalConfig({ remoteCacheAddress, upload = false }) {
   const tls = remoteCacheAddress.startsWith('https://') || remoteCacheAddress.startsWith('grpcs://');
-  return `cache(address = "${escapeStarlarkString(remoteCacheAddress)}", upload = ${upload ? 'True' : 'False'}, tls = ${tls ? 'True' : 'False'})\n`;
+  return `cache(endpoint: "${escapeWeldlangString(remoteCacheAddress)}", upload: ${upload}, tls: ${tls})\n`;
 }
 
 /** Returns the canonical path to Weld's persistent graph database inside `workDir`. */
@@ -211,7 +210,7 @@ export function sanitizeKeySegment(value) {
 
 /** Computes the deterministic cache API version digest for a Weld release tag. */
 export function computeCacheVersion(weldVersion) {
-  return createHash('sha256').update(`weld-graph-snapshot-v1|${weldVersion}`).digest('hex');
+  return createHash('sha256').update(`weld-blood-graph-v1|${weldVersion}`).digest('hex');
 }
 
 /** Computes the lowercase SHA-256 hex digest of a local file. */
@@ -222,6 +221,15 @@ export function computeFileSha256(filePath) {
 /** Strips query parameters and fragments from URLs so signed SAS tokens never leak into logs. */
 export function stripUrlQuery(text) {
   return String(text).replace(/[?#][^\s'"`<>)}\]]*/g, '');
+}
+
+/** Select exactly one release checksum. Do not accept substring matches or duplicates. */
+export function releaseChecksum(manifest, asset) {
+  const hashes = manifest.split(/\r?\n/)
+    .map(line => /^([0-9a-f]{64}) [ *](.+)$/i.exec(line))
+    .filter(match => match?.[2] === asset);
+  if (hashes.length !== 1) throw new Error(`Expected one SHA-256 checksum for ${asset}`);
+  return hashes[0][1].toLowerCase();
 }
 
 /** Streams a URL to disk with retries, optional gzip decompression, SHA-256 check, atomic rename, and mode 0755 on POSIX. */
@@ -428,9 +436,10 @@ function resolveGitExcludePath(workDir) {
   }
 }
 
-function escapeStarlarkString(value) {
+function escapeWeldlangString(value) {
   return value
     .replace(/\\/g, '\\\\')
+    .replace(/\$/g, () => '\\$')
     .replace(/"/g, '\\"')
     .replace(/\n/g, '\\n')
     .replace(/\r/g, '\\r')
