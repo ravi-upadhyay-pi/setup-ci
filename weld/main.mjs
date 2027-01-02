@@ -124,7 +124,7 @@ export async function runMain(env = process.env) {
 function readConfig(env) {
   const workingDirectory = getActionInput('working-directory', '.', env);
   return {
-    weldVersion: getActionInput('weld-version', 'v0.3.0', env),
+    weldVersion: getActionInput('weld-version', 'v0.4.0', env),
     weldRepo: getActionInput('weld-repo', 'ravi-upadhyay-pi/weld', env),
     weldSha256: getActionInput('weld-sha256', '', env),
     reapiCacheVersion: getActionInput('reapi-cache-version', 'reapi-cache-latest', env),
